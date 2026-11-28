@@ -14,7 +14,8 @@
 //!   the DHCP client is the one in `dhcp.rs`.
 
 use crate::dhcp::{self, MessageType};
-use crate::pid1::{cstring, log, logged_command, make_char_device, run_child, stock_command, write_private_file};
+use crate::pid1::{cstring, heartbeat, log, logged_command, make_char_device, run_child, stock_command, write_private_file};
+use crate::watchdog::Service;
 use crate::{sntp, usb, wifi};
 use std::fs;
 use std::io::{self, Read};
@@ -129,9 +130,11 @@ fn lease_state() -> MutexGuard<'static, LeaseState> {
 /// Starts Wi-Fi, then keeps the saved network joined. Never returns once started.
 pub fn run() {
     set_state("starting");
+    heartbeat(Service::Network);
     let start = Instant::now();
     if let Err(err) = start_chip() {
         set_state(&format!("failed: {err}"));
+        crate::pid1::retire(Service::Network);
         return;
     }
     log(&format!("wifi: started in {} s", start.elapsed().as_secs()));
@@ -347,6 +350,7 @@ fn load_saved_network() -> Option<wifi::Credentials> {
 /// Rejoins the saved network, renews the lease and keeps the clock set.
 /// `wpa_supplicant` itself reconnects after a lost connection.
 fn keep_working() -> ! {
+    heartbeat(Service::Network);
     if let Some(credentials) = load_saved_network() {
         log("wifi: joining the saved network");
         // On a failure `wpa_supplicant` keeps the network and goes on trying.
@@ -357,6 +361,7 @@ fn keep_working() -> ! {
     let mut connected = false;
     let mut next_time_sync = Instant::now();
     loop {
+        heartbeat(Service::Network);
         let now_connected = fs::read_to_string(OPERSTATE).is_ok_and(|state| state.trim() == "up");
         if now_connected != connected {
             log(if now_connected { "wifi: connected" } else { "wifi: connection lost" });
@@ -535,6 +540,20 @@ fn save_clock_to_rtc() -> io::Result<()> {
     } else {
         Err(io::Error::other(format!("hwclock ended with {status}")))
     }
+}
+
+/// Whether a network is saved, so that it is expected to work.
+pub fn has_saved_network() -> bool {
+    Path::new(SAVED_NETWORK).exists()
+}
+
+/// Whether the network works: an address applied and `wlan0` up. `None` while the
+/// lease is busy, such as during a DHCP exchange, because the watchdog must not wait.
+pub fn working() -> Option<bool> {
+    let lease = LEASE.try_lock().ok()?;
+    let applied = lease.applied.is_some();
+    drop(lease);
+    Some(applied && fs::read_to_string(OPERSTATE).is_ok_and(|state| state.trim() == "up"))
 }
 
 /// The address on the interface, for the status page.

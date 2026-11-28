@@ -29,7 +29,7 @@ Read from the running phone.
 | Namespaces | `mnt` only |
 | Command line | `console=tty0 console=/dev/null,115200n1 printk.disable_uart=1 root=/dev/ram ...`. There is no working console, so the init starts with stdin, stdout and stderr closed. See Boot image |
 | Built-in initramfs | `dev`, `dev/console`, `root`, unpacked before the boot image's ramdisk |
-| Watchdog | The `wdtk-0` to `wdtk-3` kernel threads kick it every 20 s on their own (`kick Ex WDT` in the kernel log), so the init needs to do nothing. `/proc/wdk` read `2 20 -1 1` under the Rust init; stock Android writes `0 20 30`. MediaTek's `hang_detect` logs `hang_detect disabled` without Android. The Rust init ran 218 s without a reset |
+| Watchdog | The `wdtk-0` to `wdtk-3` kernel threads kick it every 20 s on their own (`kick Ex WDT` in the kernel log), so it only catches a hung kernel; the init watches its own loops (see Watchdog). `/proc/wdk` read `2 20 -1 1` under the Rust init; stock Android writes `0 20 30`. MediaTek's `hang_detect` logs `hang_detect disabled` without Android. The Rust init ran 218 s without a reset |
 | USB gadget | `/sys/class/android_usb/android0`, with `acm`. `ttyGS0` is 229:0 |
 | `kernel.panic` | 1, so the phone restarts 1 second after a kernel panic |
 
@@ -293,11 +293,60 @@ private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). All incomin
 dropped. `sshd` does not start unless all rules were applied. `recv` opens its port only
 while it runs. The `state` match works.
 
+## Watchdog
+
+The kernel only watches itself: its `wdtk` threads kick the hardware watchdog (see
+Kernel facts), there is no `/dev/watchdog`, and no hung task or soft lockup detector.
+So the init restarts the phone normally, the only repair an unattended phone can make,
+when:
+
+- A loop stops reporting progress: 180 seconds for the reaper, the status page and the
+  SSH supervisor, and 600 seconds for the network loop, whose start or round can include
+  the chip start, a join, DHCP and three time servers. A loop that ends on purpose, such
+  as the screen without a framebuffer or a Wi-Fi start that failed, is no longer watched.
+  The console is not watched, because it waits on input for as long as it takes.
+- A network is saved and has not worked, meaning no address or `wlan0` not up, for 30
+  minutes. After each such restart in a row the wait doubles, up to 24 hours, so a
+  router that is gone for days does not restart the phone every half hour. The count
+  is kept in `/data/j2/network-restarts` and removed once the network works.
+- The init panics after running for 10 minutes. Such an image booted and started its
+  console, so the panic is treated as a passing fault and does not go to Download mode,
+  where an unattended phone would wait forever.
+
+A restart first waits at most 15 seconds for cached writes, so that a stuck eMMC cannot
+stop the restart that may repair it, and falls back to `sysrq` if the restart call
+fails. The reason is in `/data/j2/log/init.log` afterwards. At start the init logs the
+first line of `/proc/aed/reboot-reason` as `previous reset`: it read `NO VALID DATA.`
+after a pass through Download mode and `WDT status: 2 fiq step: 0  exception type: 0`
+after every software restart, so 2 does not mean a watchdog reset.
+
+Test results, each from a flashed image built for the test:
+
+| Test | Result |
+|---|---|
+| `J2_FAULT=stall`: the status page stops after its first round | Restarted at 180.9 s of uptime: `screen made no progress for 180 s`, and again each session |
+| `J2_FAULT=late-panic J2_STABLE_S=60`: a panic at 90 s | Restarted normally at 90.9 s, not to Download mode, and logged the panic |
+| `J2_NETWORK_LIMIT_S=60`, then `wpa_cli disconnect` at about 70 s | Lost at 71.6 s, restarted at 130.9 s, count `1`. The next session joined at 26 s and removed the count at 30.9 s |
+| The normal image | Ran 670 s with no restart, `ssh j2` worked, and the CPU was busy 0.3% of the time since boot |
+
+The doubling of the network wait is only unit tested, because it needs the saved
+network to stay unreachable across restarts. A stuck eMMC and a failed restart call
+have not been tested.
+
+```sh
+J2_FAULT=stall scripts/build-image.sh                  # or late-panic, with J2_STABLE_S=60
+J2_NETWORK_LIMIT_S=60 scripts/build-image.sh
+```
+
+These images log `test image with fault ...`. A stall image restarts every 3 minutes,
+but its console works in between, so `scripts/flash-boot.sh` can replace it. Never
+leave one flashed.
+
 ## Fail-safe
 
-If the init panics, the USB gadget fails, or the console is not ready within 60
-seconds, the init restarts the phone into Download mode, where the boot partition
-can be flashed again.
+If the init panics in its first 10 minutes, the USB gadget fails, or the console is
+not ready within 60 seconds, the init restarts the phone into Download mode, where the
+boot partition can be flashed again. Later faults restart normally; see Watchdog.
 
 If nothing else works, such as a boot loop that starts before the init: take out the
 battery, put it back, and hold Volume Down + Home + Power until the warning screen,

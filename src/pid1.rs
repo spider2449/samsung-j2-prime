@@ -5,10 +5,12 @@
 //! PID 1 must never exit, because that panics the kernel, which restarts the phone
 //! 1 second later (`kernel.panic` is 1).
 //!
-//! Fail-safe: if this process panics or the console cannot start, it restarts the
-//! phone into Download mode, where the stock boot image can be flashed back. The
+//! Fail-safe: if this process panics early or the console cannot start, it restarts
+//! the phone into Download mode, where the stock boot image can be flashed back. The
 //! keys Volume Down + Home + Power reach Download mode too, so the phone stays
-//! recoverable even if this code never runs.
+//! recoverable even if this code never runs. A panic after the system has run for a
+//! while restarts it normally instead, and so does a service that stops making
+//! progress or a saved network that stays lost, as decided in `watchdog`.
 
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
@@ -16,6 +18,7 @@ use crate::screen::{self, Status};
 use crate::shell::{self, Platform};
 use crate::storage;
 use crate::usb;
+use crate::watchdog::{self, NetworkWatch, Service};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -24,10 +27,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock, RwLock, TryLockError};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 extern "C" {
     fn mount(
@@ -127,6 +130,21 @@ const PERSISTENT_LOG: &str = "/data/j2/log/init.log";
 const PERSISTENT_LOG_OLD: &str = "/data/j2/log/init.log.1";
 const PERSISTENT_LOG_LIMIT: u64 = 1024 * 1024;
 
+const WATCHDOG_CHECK: Duration = Duration::from_secs(10);
+// How long a restart waits for the eMMC to take cached writes. A stuck eMMC must not
+// stop the restart that may repair it.
+const RESTART_SYNC_WAIT: Duration = Duration::from_secs(15);
+const SYSRQ_TRIGGER: &str = "/proc/sysrq-trigger";
+// Restarts in a row because the network was lost. The wait grows with each one.
+const NETWORK_RESTARTS: &str = "/data/j2/network-restarts";
+// How long the system must have run before a panic restarts it normally.
+const STABLE_UPTIME: Duration = Duration::from_secs(600);
+const AED_REBOOT_REASON: &str = "/proc/aed/reboot-reason";
+// For images built to test the watchdog; see the README. Never leave one flashed.
+const FAULT: Option<&str> = option_env!("J2_FAULT");
+const STABLE_UPTIME_TEST: Option<&str> = option_env!("J2_STABLE_S");
+const NETWORK_LIMIT_TEST: Option<&str> = option_env!("J2_NETWORK_LIMIT_S");
+
 /// The file bionic maps for system properties. There is no property service, so
 /// these values are fixed at boot. The Wi-Fi chip's launcher waits for
 /// `service.wcn.driver.ready`, which a property service would normally get from
@@ -155,13 +173,28 @@ static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 /// Held for reading while a child is waited for, so that the reaper, which takes
 /// it for writing, does not collect that child's exit status first.
 static WAITED_CHILDREN: RwLock<()> = RwLock::new(());
-/// Whether log lines are also appended to the persistent log on /data.
+/// Whether log lines are also appended to the persistent log on /data. Held while
+/// writing a line, so that switching it on loses no line.
 static PERSISTENT_LOG_ON: Mutex<bool> = Mutex::new(false);
+/// When this process started. Watchdog times count from here, because the wall
+/// clock jumps when SNTP sets it.
+static STARTED: OnceLock<Instant> = OnceLock::new();
+/// Each service's last heartbeat, as whole seconds since `STARTED` plus one, by
+/// `Service::index`. Zero means not watched.
+static HEARTBEATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Boots userspace. Never returns.
 pub fn run() -> ! {
+    STARTED.get_or_init(Instant::now);
     // The hook never returns, which stops panic=abort from killing PID 1.
-    std::panic::set_hook(Box::new(|info| fail_safe(&format!("panic: {info}"))));
+    std::panic::set_hook(Box::new(|info| {
+        let stable = STABLE_UPTIME_TEST.and_then(|text| text.parse().ok()).map_or(STABLE_UPTIME, Duration::from_secs);
+        if watchdog::panic_restarts_normally(since_start(), stable) {
+            restart(&format!("panic: {info}"))
+        } else {
+            fail_safe(&format!("panic: {info}"))
+        }
+    }));
 
     // Failures are collected because `/dev/kmsg` does not exist until the device
     // nodes below have been created.
@@ -205,6 +238,13 @@ pub fn run() -> ! {
         log(error);
     }
     log(&crate::probe::report());
+    match fs::read_to_string(AED_REBOOT_REASON) {
+        Ok(text) => log(&format!("previous reset: {}", watchdog::previous_reset(&text))),
+        Err(err) => log(&format!("previous reset: {err}")),
+    }
+    if let Some(fault) = FAULT {
+        log(&format!("watchdog: test image with fault {fault}, do not leave it flashed"));
+    }
     if fs::read_to_string(BOOT_MODE).is_ok_and(|mode| mode.trim() == CHARGER_BOOT_MODE) {
         log("charger boot mode");
     }
@@ -227,8 +267,123 @@ pub fn run() -> ! {
     if let Err(err) = thread::Builder::new().spawn(storage_and_network) {
         log(&format!("storage thread failed: {err}"));
     }
+    if let Err(err) = thread::Builder::new().spawn(watchdog_service) {
+        log(&format!("watchdog thread failed: {err}"));
+    }
     log("boot complete");
+    match FAULT {
+        Some("panic") => panic!("injected fault"),
+        Some("late-panic") => {
+            let _ = thread::Builder::new().spawn(|| {
+                thread::sleep(Duration::from_secs(90));
+                panic!("injected late fault");
+            });
+        }
+        _ => {}
+    }
     reap_forever()
+}
+
+fn since_start() -> Duration {
+    STARTED.get_or_init(Instant::now).elapsed()
+}
+
+/// Tells the watchdog that a service's loop went round.
+pub(crate) fn heartbeat(service: Service) {
+    HEARTBEATS[service.index()].store(since_start().as_secs() + 1, Ordering::Release);
+}
+
+/// Stops watching a service that ended on purpose, such as a missing display.
+pub(crate) fn retire(service: Service) {
+    HEARTBEATS[service.index()].store(0, Ordering::Release);
+}
+
+/// Restarts the phone when a service stops or the saved network stays lost. This
+/// must not wait on anything a stuck service may hold.
+fn watchdog_service() {
+    let first_limit =
+        NETWORK_LIMIT_TEST.and_then(|text| text.parse().ok()).map_or(watchdog::NETWORK_LOST_LIMIT, Duration::from_secs);
+    let mut network = NetworkWatch::default();
+    // Read once /data is mounted. Before that no network can be saved.
+    let mut network_restarts: Option<u32> = None;
+    loop {
+        thread::sleep(WATCHDOG_CHECK);
+        let now = since_start();
+        let beats = std::array::from_fn(|index| match HEARTBEATS[index].load(Ordering::Acquire) {
+            0 => None,
+            seconds => Some(Duration::from_secs(seconds - 1)),
+        });
+        if let Some((service, silent)) = watchdog::stalled(&beats, now) {
+            restart(&format!("{} made no progress for {} s", service.name(), silent.as_secs()));
+        }
+
+        if !crate::network::DATA_READY.load(Ordering::Acquire) {
+            continue;
+        }
+        let restarts = *network_restarts.get_or_insert_with(|| {
+            fs::read_to_string(NETWORK_RESTARTS).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
+        });
+        let saved = crate::network::has_saved_network();
+        // Busy, such as during a DHCP exchange: try again next round.
+        let Some(working) = crate::network::working() else {
+            continue;
+        };
+        if working && restarts > 0 {
+            match fs::remove_file(NETWORK_RESTARTS) {
+                Ok(()) => log("watchdog: the network works again"),
+                Err(err) => log(&format!("watchdog: restart count not cleared: {err}")),
+            }
+            network_restarts = Some(0);
+        }
+        let limit = watchdog::network_lost_limit(first_limit, restarts);
+        if network.update(now, saved, working, limit) {
+            let count = format!("{}\n", restarts + 1);
+            let finished = within(RESTART_SYNC_WAIT, move || {
+                if let Err(err) = write_private_file(NETWORK_RESTARTS, &count) {
+                    log(&format!("watchdog: restart count not saved: {err}"));
+                }
+            });
+            if !finished {
+                log_without_waiting("watchdog: saving the restart count did not finish");
+            }
+            restart(&format!(
+                "the saved network did not work for {} s, restart {} in a row for this",
+                limit.as_secs(),
+                restarts + 1
+            ));
+        }
+    }
+}
+
+/// Restarts normally, for a fault a restart may repair. Never returns.
+fn restart(reason: &str) -> ! {
+    log_without_waiting(&format!("watchdog: restarting: {reason}"));
+    let synced = within(RESTART_SYNC_WAIT, || {
+        // SAFETY: `sync` takes no arguments and has no memory safety requirements.
+        unsafe { sync() }
+    });
+    if !synced {
+        log_without_waiting("watchdog: cached writes did not finish, restarting anyway");
+    }
+    // SAFETY: this reboot command takes no pointer arguments.
+    unsafe { syscall(SYS_REBOOT, REBOOT_MAGIC1, REBOOT_MAGIC2, REBOOT_CMD_RESTART, 0) };
+    log_without_waiting(&format!("watchdog: restart failed: {}, trying sysrq", io::Error::last_os_error()));
+    if let Err(err) = fs::write(SYSRQ_TRIGGER, "b") {
+        log_without_waiting(&format!("watchdog: sysrq failed: {err}"));
+    }
+    park()
+}
+
+/// Runs `work` on its own thread and waits for it at most `limit`, for work that a
+/// stuck eMMC can hold up. Returns whether it finished. Unfinished work goes on in
+/// the background.
+fn within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = mpsc::channel();
+    let started = thread::Builder::new().spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    started.is_ok() && finished.recv_timeout(limit).is_ok()
 }
 
 fn serial_console() {
@@ -272,7 +427,9 @@ fn serve_shell() -> io::Result<()> {
 }
 
 fn status_screen() {
-    if let Err(err) = run_status_screen() {
+    let result = run_status_screen();
+    retire(Service::Screen);
+    if let Err(err) = result {
         log(&format!("screen: stopped: {err}"));
     }
 }
@@ -293,6 +450,11 @@ fn run_status_screen() -> io::Result<()> {
     log(&format!("screen: {}x{}, stride {}", format.width, format.height, format.stride));
     let mut canvas = Canvas::new(format);
     loop {
+        heartbeat(Service::Screen);
+        if FAULT == Some("stall") {
+            log("screen: injected stall");
+            park();
+        }
         screen::draw(&mut canvas, format.width, format.height, &read_status());
         framebuffer.present(canvas.pixels())?;
         thread::sleep(SCREEN_INTERVAL);
@@ -670,13 +832,32 @@ fn make_partition_devices() -> io::Result<()> {
 /// mounted, to the persistent log. Errors are ignored because there is nowhere else
 /// to report them.
 pub fn log(message: &str) {
+    write_log(message, true);
+}
+
+/// Logs without waiting for another thread's log line, for a restart that must
+/// happen even if a stuck eMMC holds that thread. The line may then miss /data.
+fn log_without_waiting(message: &str) {
+    write_log(message, false);
+}
+
+fn write_log(message: &str, wait: bool) {
     if let Ok(mut kmsg) = OpenOptions::new().write(true).open("/dev/kmsg") {
         for line in message.lines() {
             let _ = writeln!(kmsg, "j2-init: {line}");
         }
     }
     // Held across both files so that lines keep the same order in each.
-    let persistent = PERSISTENT_LOG_ON.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = if wait {
+        Some(PERSISTENT_LOG_ON.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    } else {
+        match PERSISTENT_LOG_ON.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    };
+    let persistent = guard.as_deref().copied().unwrap_or(false);
     let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
     let seconds = uptime.split_whitespace().next().unwrap_or("?");
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(INIT_LOG) {
@@ -684,7 +865,7 @@ pub fn log(message: &str) {
             let _ = writeln!(file, "[{seconds}] {line}");
         }
     }
-    if *persistent {
+    if persistent {
         if let Ok(mut file) = open_persistent_log() {
             let now = wall_clock_text();
             for line in message.lines() {
@@ -698,6 +879,7 @@ pub fn log(message: &str) {
 /// round while a child is being waited for.
 fn reap_forever() -> ! {
     loop {
+        heartbeat(Service::Reaper);
         if let Ok(_nobody_waiting) = WAITED_CHILDREN.try_write() {
             loop {
                 let mut status = 0;

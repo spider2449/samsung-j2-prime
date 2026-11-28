@@ -189,6 +189,7 @@ pub fn ssh_running() -> bool {
 pub fn ssh_service() {
     let mut reported = false;
     loop {
+        crate::pid1::heartbeat(crate::watchdog::Service::Ssh);
         let installed = Path::new(ROOT_SSHD).exists() && Path::new(ROOT_HOST_KEY).exists();
         if FIREWALL_READY.load(Ordering::Acquire) && installed {
             match start_sshd() {
@@ -198,6 +199,7 @@ pub fn ssh_service() {
                     // The reaper collects it, so its entry in /proc shows it ended.
                     let entry = format!("/proc/{process}");
                     while Path::new(&entry).exists() {
+                        crate::pid1::heartbeat(crate::watchdog::Service::Ssh);
                         thread::sleep(SERVICE_CHECK);
                     }
                     SSH_RUNNING.store(false, Ordering::Release);

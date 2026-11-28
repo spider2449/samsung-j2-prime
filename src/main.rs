@@ -31,6 +31,10 @@ mod storage;
 #[cfg(any(target_os = "linux", test))]
 mod transfer;
 mod usb;
+#[cfg(any(target_os = "linux", test))]
+// Only the init uses it; host tests build the decisions alone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod watchdog;
 // The scan list helpers are for a Wi-Fi picker on the screen, not ported yet.
 #[allow(dead_code)]
 mod wifi;
