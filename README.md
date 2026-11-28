@@ -71,7 +71,8 @@ scripts/build-image.sh        # target/j2-boot.img; never touches the phone
 scripts/flash-boot.sh target/j2-boot.img
 ```
 
-`scripts/flash-boot.sh IMAGE` reboots to Download mode from Android if needed and
+`scripts/flash-boot.sh IMAGE` reboots to Download mode if needed, through adb under
+Android or `reboot download` on the Rust init's console, and
 flashes IMAGE to `BOOT` with samloader-rs. To go back to Android with root:
 
 ```bash
@@ -106,6 +107,12 @@ basic device nodes and read-only nodes for `boot`, `recovery`, `system` and
 `userdata`, and logs to the kernel log and `/run/init.log`. It writes to no
 partition.
 
+`/system` is mounted read-only with `noload`, which skips the ext4 journal, because
+replaying it would write even for a read-only mount; `/proc/mounts` shows
+`ro,relatime,norecovery`. `sh LINE` runs a line with the stock `/system/bin/sh`, so
+`toybox`, `ps` and `df` work. There is no property area yet, so `getprop` prints
+nothing.
+
 It starts a serial console on USB as 0e8d:2007, a CDC ACM device that Windows binds
 to its own `usbser` driver. The stock `acm` ID, 04e8:685d, is also Download mode's.
 The console appeared on the PC 19 seconds after flashing, and the init started at
@@ -116,7 +123,7 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 ```
 
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
-`reboot [download|recovery]`, `poweroff`.
+`sh LINE`, `reboot [download|recovery]`, `poweroff`.
 
 ## Fail-safe
 

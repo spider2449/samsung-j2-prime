@@ -17,6 +17,7 @@ const HELP: &str = "commands:
   write PATH VALUE      write VALUE to a file, such as a sysfs attribute
   dmesg [LINES]         kernel log, the last 50 lines by default
   log                   this init's log
+  sh LINE               run LINE with the stock shell in /system
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -29,6 +30,8 @@ pub trait Platform {
     /// Powers off. Returns only on failure.
     fn power_off(&self) -> io::Error;
     fn init_log(&self) -> io::Result<String>;
+    /// Runs a line with the stock shell and returns its output.
+    fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>>;
 }
 
 /// Serves commands until input ends.
@@ -86,6 +89,17 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
             Ok(text) => write!(out, "{text}"),
             Err(err) => writeln!(out, "log: {err}"),
         },
+        ("sh", "") => writeln!(out, "usage: sh LINE"),
+        ("sh", rest) => match platform.run_stock_shell(rest) {
+            Ok(bytes) => {
+                out.write_all(&bytes)?;
+                if !bytes.ends_with(b"\n") && !bytes.is_empty() {
+                    writeln!(out)?;
+                }
+                Ok(())
+            }
+            Err(err) => writeln!(out, "sh: {err}"),
+        },
         ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
         ("reboot", target @ ("download" | "recovery")) => {
             writeln!(out, "reboot failed: {}", platform.reboot(Some(target)))
@@ -141,6 +155,9 @@ mod tests {
         fn init_log(&self) -> io::Result<String> {
             Ok("[0.5] started\n".into())
         }
+        fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {
+            Ok(format!("ran {line}").into_bytes())
+        }
     }
 
     fn session(input: &str, fake: &Fake) -> String {
@@ -183,6 +200,13 @@ mod tests {
         assert!(text.contains("42\n"));
         assert!(text.contains("sub/\nvalue\n"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sh_passes_the_whole_line() {
+        let text = session("sh ls -l /system | head\nsh\n", &Fake::default());
+        assert!(text.contains("ran ls -l /system | head\n"));
+        assert!(text.contains("usage: sh LINE"));
     }
 
     #[test]

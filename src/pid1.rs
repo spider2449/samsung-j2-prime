@@ -17,8 +17,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 use std::thread;
 use std::time::Duration;
 
@@ -39,6 +41,7 @@ extern "C" {
 }
 
 const WNOHANG: c_int = 1;
+const MS_RDONLY: c_ulong = 1;
 const S_IFCHR: c_uint = 0o020000;
 const S_IFBLK: c_uint = 0o060000;
 
@@ -93,11 +96,24 @@ const DEVICES: &[(&str, u32, u32, c_uint)] = &[
     ("/dev/ptmx", 5, 2, 0o666),
 ];
 
-/// Partitions made as read-only /dev/NAME nodes, so the console can inspect them.
-/// Nothing in this init writes to any partition.
+/// The stock system partition, mounted read-only for its programs. `noload` skips
+/// the ext4 journal, because replaying it would write to the partition even for a
+/// read-only mount.
+const SYSTEM_DEVICE: &str = "/dev/system";
+const SYSTEM_DIR: &str = "/system";
+const SYSTEM_MOUNT_OPTIONS: &str = "noload";
+const STOCK_SHELL: &str = "/system/bin/sh";
+const STOCK_SHELL_OUTPUT: &str = "/run/stock-shell-output";
+const STOCK_PATH: &str = "/system/bin:/system/xbin:/system/vendor/bin";
+
+/// Partitions made as read-only /dev/NAME nodes, for the console and for mounting
+/// /system. Nothing in this init writes to any partition.
 const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata"];
 
 static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
+/// Held for reading while a child is waited for, so that the reaper, which takes
+/// it for writing, does not collect that child's exit status first.
+static WAITED_CHILDREN: RwLock<()> = RwLock::new(());
 
 /// Boots userspace. Never returns.
 pub fn run() -> ! {
@@ -127,6 +143,9 @@ pub fn run() -> ! {
     }
     if let Err(err) = make_partition_devices() {
         errors.push(format!("partition devices failed: {err}"));
+    }
+    if let Err(err) = mount_system() {
+        errors.push(format!("mount {SYSTEM_DIR} failed: {err}"));
     }
 
     log("starting");
@@ -254,6 +273,55 @@ impl Platform for KernelPlatform {
     fn init_log(&self) -> io::Result<String> {
         fs::read_to_string(INIT_LOG)
     }
+
+    fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {
+        // Output goes to a file instead of a pipe, so that a background program
+        // started by the line cannot keep this call waiting.
+        let output = File::create(STOCK_SHELL_OUTPUT)?;
+        let status = run_child(
+            stock_command(STOCK_SHELL)
+                .args(["-c", line])
+                .stdout(output.try_clone()?)
+                .stderr(output),
+        )?;
+        let mut text = fs::read(STOCK_SHELL_OUTPUT)?;
+        if !status.success() {
+            text.extend_from_slice(format!("({status})\n").as_bytes());
+        }
+        Ok(text)
+    }
+}
+
+/// A stock program with the environment Android gives it.
+fn stock_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", STOCK_PATH)
+        .env("ANDROID_ROOT", SYSTEM_DIR)
+        .env("ANDROID_DATA", "/data")
+        .stdin(Stdio::null());
+    command
+}
+
+/// Runs a program to its end and returns how it ended.
+fn run_child(command: &mut Command) -> io::Result<ExitStatus> {
+    let _waiting = WAITED_CHILDREN.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    command.status()
+}
+
+fn mount_system() -> io::Result<()> {
+    fs::create_dir_all(SYSTEM_DIR)?;
+    let source = cstring(SYSTEM_DEVICE)?;
+    let target = cstring(SYSTEM_DIR)?;
+    let fstype = cstring("ext4")?;
+    let options = cstring(SYSTEM_MOUNT_OPTIONS)?;
+    // SAFETY: all pointers are valid NUL-terminated strings for the call duration.
+    let rc = unsafe { mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), MS_RDONLY, options.as_ptr().cast()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::os::unix::fs::symlink("/system/vendor", "/vendor")
 }
 
 fn cstring(value: &str) -> io::Result<CString> {
@@ -324,14 +392,17 @@ pub fn log(message: &str) {
     }
 }
 
-/// Collects exited children, such as orphans re-parented to PID 1.
+/// Collects exited children, such as orphans re-parented to PID 1. It skips a
+/// round while a child is being waited for.
 fn reap_forever() -> ! {
     loop {
-        loop {
-            let mut status = 0;
-            // SAFETY: `status` is a valid writable c_int for the call duration.
-            if unsafe { waitpid(-1, &mut status, WNOHANG) } <= 0 {
-                break;
+        if let Ok(_nobody_waiting) = WAITED_CHILDREN.try_write() {
+            loop {
+                let mut status = 0;
+                // SAFETY: `status` is a valid writable c_int for the call duration.
+                if unsafe { waitpid(-1, &mut status, WNOHANG) } <= 0 {
+                    break;
+                }
             }
         }
         thread::sleep(Duration::from_secs(1));

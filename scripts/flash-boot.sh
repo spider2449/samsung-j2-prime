@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Flashes IMAGE to the boot partition with samloader-rs, then the phone restarts.
-# The phone must be running Android with adb, or already be in Download mode.
+# The phone must be running Android with adb, the Rust init with its console, or
+# already be in Download mode.
 #
 # `samloader detect` is never used: after it, the next session's handshake fails
 # until the phone is restarted.
@@ -34,8 +35,19 @@ download_mode() {
         "@(Get-PnpDevice -PresentOnly | Where-Object { \$_.InstanceId -match 'VID_04E8&PID_685D' }).Count" | tr -d '\r'
 }
 
+console_present() {
+    powershell -NoProfile -Command \
+        "@(Get-PnpDevice -PresentOnly | Where-Object { \$_.InstanceId -match 'VID_0E8D&PID_2007' }).Count" | tr -d '\r'
+}
+
 if [ "$(download_mode)" = 0 ]; then
-    "$adb" reboot download
+    if [ "$(console_present)" != 0 ]; then
+        # The Rust init is running: it has no adb, but its console can restart.
+        powershell -NoProfile -File "$(cygpath -w "$root/scripts/console.ps1")" \
+            -Lines 'reboot download' -Seconds 3 >/dev/null 2>&1 || true
+    else
+        "$adb" reboot download
+    fi
     for _ in $(seq 1 60); do
         [ "$(download_mode)" != 0 ] && break
         sleep 1
