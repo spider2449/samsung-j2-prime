@@ -7,6 +7,8 @@
 mod pid1;
 mod probe;
 mod shell;
+#[cfg(any(target_os = "linux", test))]
+mod storage;
 mod usb;
 
 fn main() {

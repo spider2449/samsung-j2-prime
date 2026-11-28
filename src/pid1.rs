@@ -11,18 +11,20 @@
 //! recoverable even if this code never runs.
 
 use crate::shell::{self, Platform};
+use crate::storage;
 use crate::usb;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 extern "C" {
     fn mount(
@@ -42,6 +44,7 @@ extern "C" {
 
 const WNOHANG: c_int = 1;
 const MS_RDONLY: c_ulong = 1;
+const MS_NOATIME: c_ulong = 1024;
 const S_IFCHR: c_uint = 0o020000;
 const S_IFBLK: c_uint = 0o060000;
 
@@ -106,14 +109,30 @@ const STOCK_SHELL: &str = "/system/bin/sh";
 const STOCK_SHELL_OUTPUT: &str = "/run/stock-shell-output";
 const STOCK_PATH: &str = "/system/bin:/system/xbin:/system/vendor/bin";
 
-/// Partitions made as read-only /dev/NAME nodes, for the console and for mounting
-/// /system. Nothing in this init writes to any partition.
+/// The data partition. It is checked and mounted only when it holds ext4, which
+/// it does only after being formatted by hand; see the README.
+const DATA_DEVICE: &str = "/dev/userdata";
+const DATA_DIR: &str = "/data";
+const E2FSCK: &str = "/system/bin/e2fsck";
+const E2FSCK_LOG: &str = "/run/e2fsck.log";
+const SETTINGS_DIR: &str = "/data/j2";
+// The log kept across restarts, so that the reason for one can be read afterwards.
+// One older file is kept, so this uses at most twice the limit.
+const PERSISTENT_LOG_DIR: &str = "/data/j2/log";
+const PERSISTENT_LOG: &str = "/data/j2/log/init.log";
+const PERSISTENT_LOG_OLD: &str = "/data/j2/log/init.log.1";
+const PERSISTENT_LOG_LIMIT: u64 = 1024 * 1024;
+
+/// Partitions made as /dev/NAME nodes, for the console and for mounting /system and
+/// /data. Only `userdata` is written to, through the filesystem mounted on /data.
 const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata"];
 
 static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 /// Held for reading while a child is waited for, so that the reaper, which takes
 /// it for writing, does not collect that child's exit status first.
 static WAITED_CHILDREN: RwLock<()> = RwLock::new(());
+/// Whether log lines are also appended to the persistent log on /data.
+static PERSISTENT_LOG_ON: Mutex<bool> = Mutex::new(false);
 
 /// Boots userspace. Never returns.
 pub fn run() -> ! {
@@ -163,6 +182,10 @@ pub fn run() -> ! {
     if let Err(err) = thread::Builder::new().spawn(console_deadline) {
         log(&format!("console deadline thread failed: {err}"));
     }
+    // On its own thread, because e2fsck can take long and must not hold up the rest.
+    if let Err(err) = thread::Builder::new().spawn(storage) {
+        log(&format!("storage thread failed: {err}"));
+    }
     log("boot complete");
     reap_forever()
 }
@@ -205,6 +228,90 @@ fn serve_shell() -> io::Result<()> {
     let port = OpenOptions::new().read(true).write(true).open(SERIAL_DEVICE)?;
     let reader = BufReader::new(File::try_clone(&port)?);
     shell::run(reader, port, &KernelPlatform)
+}
+
+fn storage() {
+    match mount_data() {
+        Ok(true) => {
+            log("data: mounted");
+            if let Err(err) = start_persistent_log() {
+                log(&format!("log: not kept across restarts: {err}"));
+            }
+        }
+        // Never formatted here: that would erase /data after any passing fault.
+        Ok(false) => log("data: userdata is not ext4, so nothing is saved; format it by hand"),
+        Err(err) => log(&format!("data: not mounted, nothing will be saved: {err}")),
+    }
+}
+
+/// Checks and mounts /data if `userdata` holds ext4. Returns whether it mounted.
+fn mount_data() -> io::Result<bool> {
+    let mut superblock = [0u8; storage::SUPERBLOCK_PREFIX];
+    let mut device = File::open(DATA_DEVICE)?;
+    device.seek(SeekFrom::Start(storage::SUPERBLOCK_OFFSET))?;
+    device.read_exact(&mut superblock)?;
+    drop(device);
+    if !storage::is_ext_superblock(&superblock) {
+        return Ok(false);
+    }
+    let check = run_child(logged_command(E2FSCK, E2FSCK_LOG)?.args(["-p", DATA_DEVICE]))?;
+    // Codes 1 and 2 mean it fixed something. Others are left to the mount below.
+    if !check.success() {
+        log(&format!("data: e2fsck ended with {check}, see {E2FSCK_LOG}"));
+    }
+    fs::create_dir_all(DATA_DIR)?;
+    let source = cstring(DATA_DEVICE)?;
+    let target = cstring(DATA_DIR)?;
+    let fstype = cstring("ext4")?;
+    // SAFETY: all pointers are valid NUL-terminated strings for the call duration.
+    let rc = unsafe { mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), MS_NOATIME, ptr::null()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::create_dir_all(SETTINGS_DIR)?;
+    fs::set_permissions(SETTINGS_DIR, fs::Permissions::from_mode(0o700))?;
+    Ok(true)
+}
+
+/// Starts copying log lines to /data, beginning with the lines of this session so far.
+fn start_persistent_log() -> io::Result<()> {
+    let mut on = PERSISTENT_LOG_ON.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    fs::create_dir_all(PERSISTENT_LOG_DIR)?;
+    fs::set_permissions(PERSISTENT_LOG_DIR, fs::Permissions::from_mode(0o700))?;
+    let earlier = fs::read_to_string(INIT_LOG).unwrap_or_default();
+    let mut file = open_persistent_log()?;
+    // Lines from before /data was mounted get the time they were copied, but keep
+    // their uptime.
+    let now = wall_clock_text();
+    writeln!(file, "{now} --- session start ---")?;
+    for line in earlier.lines() {
+        writeln!(file, "{now} {line}")?;
+    }
+    *on = true;
+    Ok(())
+}
+
+/// Opens the persistent log for appending, first moving a full one aside.
+fn open_persistent_log() -> io::Result<File> {
+    if fs::metadata(PERSISTENT_LOG).is_ok_and(|meta| meta.len() >= PERSISTENT_LOG_LIMIT) {
+        fs::rename(PERSISTENT_LOG, PERSISTENT_LOG_OLD)?;
+    }
+    OpenOptions::new().create(true).append(true).mode(0o600).open(PERSISTENT_LOG)
+}
+
+/// The time from the RTC, which is not set from the network yet.
+fn wall_clock_text() -> String {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or_else(|_| "before-1970".to_string(), |elapsed| storage::utc_text(elapsed.as_secs()))
+}
+
+/// A stock program that writes its output and errors to a new file.
+fn logged_command(program: &str, log_path: &str) -> io::Result<Command> {
+    let log = File::create(log_path)?;
+    let mut command = stock_command(program);
+    command.stdout(log.try_clone()?).stderr(log);
+    Ok(command)
 }
 
 /// Catches a console setup that hangs instead of failing.
@@ -375,19 +482,30 @@ fn make_partition_devices() -> io::Result<()> {
     Ok(())
 }
 
-/// Writes each line to the kernel log and to /run/init.log. Errors are ignored
-/// because there is nowhere else to report them.
+/// Writes each line to the kernel log, to /run/init.log and, once /data is
+/// mounted, to the persistent log. Errors are ignored because there is nowhere else
+/// to report them.
 pub fn log(message: &str) {
     if let Ok(mut kmsg) = OpenOptions::new().write(true).open("/dev/kmsg") {
         for line in message.lines() {
             let _ = writeln!(kmsg, "j2-init: {line}");
         }
     }
+    // Held across both files so that lines keep the same order in each.
+    let persistent = PERSISTENT_LOG_ON.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
     let seconds = uptime.split_whitespace().next().unwrap_or("?");
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(INIT_LOG) {
         for line in message.lines() {
             let _ = writeln!(file, "[{seconds}] {line}");
+        }
+    }
+    if *persistent {
+        if let Ok(mut file) = open_persistent_log() {
+            let now = wall_clock_text();
+            for line in message.lines() {
+                let _ = writeln!(file, "{now} [{seconds}] {line}");
+            }
         }
     }
 }
