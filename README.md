@@ -163,6 +163,79 @@ scripts/screenshot.ps1 -OutFile screen.png
 reads the framebuffer over the console, compressed with the stock `gzip` and encoded
 with `toybox base64`, which has no link of its own.
 
+## Wi-Fi
+
+The init starts Wi-Fi by itself once `/data` has been tried, with the stock programs
+and firmware from the read-only `/system`, and joins the saved network if there is
+one. `/run/wifi-state` reads `starting`, `ready` or `failed: REASON`. The status page
+shows the address. On the console:
+
+```text
+wifi join SSID PASSPHRASE
+wifi
+wifi forget
+dhcp
+```
+
+Use double quotes around a value with spaces. Hidden networks work, because every
+network is set to `scan_ssid 1`. The details are saved only after joining and DHCP
+work, so a mistyped passphrase does not replace a good one.
+
+**The passphrase is stored unencrypted** in `/data/j2/wifi-network`, readable only by
+root. It is not put in the image, not sent through a shell and not logged, but the
+console echoes what is typed back to the computer.
+
+The init runs these steps, found by hand on the console, in this order:
+
+1. Mount `EFS` read-only with `noload` on `/efs`. The driver reads its MAC address
+   from `/efs/wifi/.mac.info`; without it the address is all zeros.
+2. Write `/system/etc/firmware` to `/sys/module/firmware_class/parameters/path`. The
+   driver itself loads `/etc/firmware/WIFI_RAM_CODE_6735`, a fixed path, which is why
+   the init makes `/etc` with links into `/system/etc`. Without it the power on fails
+   with `kalFirmwareImageMapping fail!`.
+3. Create `/dev/wmtdetect`, `/dev/btif` and `/dev/ttyMT2` from `/sys/dev/char`.
+4. Run `wmt_loader`, which ends with status 255 every time, as on the A32, and then
+   create `/dev/stpwmt`, `/dev/wmtWifi` and `/dev/stpbt`.
+5. Start `6620_launcher -p /system/etc/firmware/`, wait 8 seconds, write `1` to
+   `/dev/wmtWifi`. `wlan0` appears.
+6. `ip link set wlan0 up`, then `wpa_supplicant` with its control directory owned by
+   uid 1010, then the private command `USE_NETWORK ON`.
+
+Samsung's `wpa_supplicant` skips every scan and connection, logging
+`Skip scan - bUseNetwork false`, until it gets `USE_NETWORK ON`, which the Android
+framework normally sends. It was found by disassembling the binary: the flag is a
+field at offset 0x1f0 of `struct wpa_supplicant`, set to 1 by `USE_NETWORK ON` and 0 by
+`USE_NETWORK OFF`.
+
+The launcher waits for the property `service.wcn.driver.ready`, which the init
+provides in a read-only `/dev/__properties__`. Android 6.0's stock `getprop` reads that
+file, so its format matches Android 7.0's single-file layout.
+
+The stock `dhcpcd` is a cut-down build that takes neither `-1` nor `-B`, so the DHCP
+client is the Rust one from amazing-a32-os, as are the lease renewal and SNTP. The
+clock is set after each connection and every 6 hours.
+
+`/dev/log/*` are made at boot, so `sh logcat -d -s wpa_supplicant` shows what the
+stock programs log.
+
+Test results, with a saved WPA2 network and USB attached:
+
+- 5 boots in a row joined at 25 to 26 seconds of uptime, got the same address and set
+  the clock, and were still running at 87 seconds. Wi-Fi was `ready` at 12 seconds.
+- `wifi join` worked while connected to the same network, leaving it first.
+- 8.8.8.8 answered pings and names resolved.
+
+Known problems:
+
+- Once, a `wifi join` about 30 seconds after boot ended in a kernel panic: an oops in
+  `kmem_cache_alloc` in a `wpa_cli` process, after a NULL pointer fault at 39.96 s
+  whose task name was already garbled, so memory had been corrupted before. The
+  phone restarted by itself. `/proc/last_kmsg`, read after the restart, kept the
+  panic; it holds only 768 lines and is lost when the phone goes through Download
+  mode. The same join, and joins at boot, have not failed since. The cause is not
+  known; the Wi-Fi driver is the likely suspect.
+- Saving the clock to the RTC fails: `hwclock` ends with status 1.
+
 ## Fail-safe
 
 If the init panics, the USB gadget fails, or the console is not ready within 60

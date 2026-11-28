@@ -3,20 +3,33 @@
 //! Running as PID 1 boots the system. Running as any other PID only prints a
 //! read-only device report, so the binary is safe to try under stock Android.
 
+#[cfg(any(target_os = "linux", test))]
+// The DHCP server half is for a USB network, not ported yet.
+#[allow(dead_code)]
+mod dhcp;
 // Copied from amazing-a32-os, which uses more of its drawing helpers.
 #[allow(dead_code)]
 mod display;
 #[cfg(target_os = "linux")]
 mod fb;
 #[cfg(target_os = "linux")]
+mod network;
+#[cfg(target_os = "linux")]
 mod pid1;
 mod probe;
+#[cfg(any(target_os = "linux", test))]
+mod properties;
 #[cfg(any(target_os = "linux", test))]
 mod screen;
 mod shell;
 #[cfg(any(target_os = "linux", test))]
+mod sntp;
+#[cfg(any(target_os = "linux", test))]
 mod storage;
 mod usb;
+// The scan list helpers are for a Wi-Fi picker on the screen, not ported yet.
+#[allow(dead_code)]
+mod wifi;
 
 fn main() {
     #[cfg(target_os = "linux")]

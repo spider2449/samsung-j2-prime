@@ -18,6 +18,11 @@ const HELP: &str = "commands:
   dmesg [LINES]         kernel log, the last 50 lines by default
   log                   this init's log
   sh LINE               run LINE with the stock shell in /system
+  wifi                  show the Wi-Fi state
+  wifi join SSID PASS   join a WPA2 network, also a hidden one, and keep it;
+                        use double quotes around a value with spaces
+  wifi forget           leave the network and erase its saved details
+  dhcp                  get a new Wi-Fi address now
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -32,6 +37,10 @@ pub trait Platform {
     fn init_log(&self) -> io::Result<String>;
     /// Runs a line with the stock shell and returns its output.
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>>;
+    fn wifi_status(&self) -> io::Result<String>;
+    fn wifi_join(&self, credentials: &crate::wifi::Credentials) -> io::Result<String>;
+    fn wifi_forget(&self) -> io::Result<String>;
+    fn dhcp(&self) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -100,12 +109,29 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
             }
             Err(err) => writeln!(out, "sh: {err}"),
         },
+        ("wifi", "") => report(out, platform.wifi_status()),
+        ("wifi", "forget") => report(out, platform.wifi_forget()),
+        ("wifi", rest) if rest.starts_with("join ") => {
+            match crate::wifi::parse_join(&rest["join ".len()..]) {
+                Ok(credentials) => report(out, platform.wifi_join(&credentials)),
+                Err(err) => writeln!(out, "wifi: {err}"),
+            }
+        }
+        ("dhcp", "") => report(out, platform.dhcp()),
         ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
         ("reboot", target @ ("download" | "recovery")) => {
             writeln!(out, "reboot failed: {}", platform.reboot(Some(target)))
         }
         ("poweroff", _) => writeln!(out, "poweroff failed: {}", platform.power_off()),
         _ => writeln!(out, "unknown command: {line} (try help)"),
+    }
+}
+
+/// Prints a result, or its error, which is never the passphrase.
+fn report(out: &mut impl Write, result: io::Result<String>) -> io::Result<()> {
+    match result {
+        Ok(text) => writeln!(out, "{text}"),
+        Err(err) => writeln!(out, "error: {err}"),
     }
 }
 
@@ -158,6 +184,18 @@ mod tests {
         fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {
             Ok(format!("ran {line}").into_bytes())
         }
+        fn wifi_status(&self) -> io::Result<String> {
+            Ok("startup: ready".into())
+        }
+        fn wifi_join(&self, credentials: &crate::wifi::Credentials) -> io::Result<String> {
+            Ok(format!("joining {}", credentials.ssid))
+        }
+        fn wifi_forget(&self) -> io::Result<String> {
+            Err(io::Error::other("not joined"))
+        }
+        fn dhcp(&self) -> io::Result<String> {
+            Ok("address 192.0.2.5/24".into())
+        }
     }
 
     fn session(input: &str, fake: &Fake) -> String {
@@ -207,6 +245,24 @@ mod tests {
         let text = session("sh ls -l /system | head\nsh\n", &Fake::default());
         assert!(text.contains("ran ls -l /system | head\n"));
         assert!(text.contains("usage: sh LINE"));
+    }
+
+    #[test]
+    fn wifi_commands_reach_the_platform() {
+        let text = session("wifi
+wifi join \"my net\" password1
+wifi forget
+dhcp
+wifi join x short
+", &Fake::default());
+        assert!(text.contains("startup: ready"));
+        // The SSID is passed on as hex.
+        assert!(text.contains("joining 6d79206e6574"));
+        assert!(text.contains("error: not joined"));
+        assert!(text.contains("address 192.0.2.5/24"));
+        assert!(text.contains("wifi: the passphrase must be 8 to 63"));
+        assert!(!text.contains("password1
+"));
     }
 
     #[test]

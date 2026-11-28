@@ -119,12 +119,20 @@ const DATA_DIR: &str = "/data";
 const E2FSCK: &str = "/system/bin/e2fsck";
 const E2FSCK_LOG: &str = "/run/e2fsck.log";
 const SETTINGS_DIR: &str = "/data/j2";
+const RESOLV_CONF: &str = "/run/resolv.conf";
 // The log kept across restarts, so that the reason for one can be read afterwards.
 // One older file is kept, so this uses at most twice the limit.
 const PERSISTENT_LOG_DIR: &str = "/data/j2/log";
 const PERSISTENT_LOG: &str = "/data/j2/log/init.log";
 const PERSISTENT_LOG_OLD: &str = "/data/j2/log/init.log.1";
 const PERSISTENT_LOG_LIMIT: u64 = 1024 * 1024;
+
+/// The file bionic maps for system properties. There is no property service, so
+/// these values are fixed at boot. The Wi-Fi chip's launcher waits for
+/// `service.wcn.driver.ready`, which a property service would normally get from
+/// `wmt_loader`.
+const PROPERTY_AREA: &str = "/dev/__properties__";
+const STOCK_PROPERTIES: &[(&str, &str)] = &[("ro.build.type", "user"), ("service.wcn.driver.ready", "yes")];
 
 /// The framebuffer, `mtkfb`: 540x960 at 32 bits, three pages in a 544-pixel stride.
 const FB_SYSFS_DEV: &str = "/sys/class/graphics/fb0/dev";
@@ -140,7 +148,8 @@ const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
 
 /// Partitions made as /dev/NAME nodes, for the console and for mounting /system and
 /// /data. Only `userdata` is written to, through the filesystem mounted on /data.
-const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata"];
+/// `EFS` holds the Wi-Fi MAC address and is mounted read-only.
+const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata", "EFS"];
 
 static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 /// Held for reading while a child is waited for, so that the reaper, which takes
@@ -181,6 +190,15 @@ pub fn run() -> ! {
     if let Err(err) = mount_system() {
         errors.push(format!("mount {SYSTEM_DIR} failed: {err}"));
     }
+    if let Err(err) = write_property_area() {
+        errors.push(format!("property area failed: {err}"));
+    }
+    if let Err(err) = prepare_etc() {
+        errors.push(format!("/etc failed: {err}"));
+    }
+    if let Err(err) = make_logger_devices() {
+        errors.push(format!("logger devices failed: {err}"));
+    }
 
     log("starting");
     for error in &errors {
@@ -201,8 +219,9 @@ pub fn run() -> ! {
     if let Err(err) = thread::Builder::new().spawn(status_screen) {
         log(&format!("screen thread failed: {err}"));
     }
-    // On its own thread, because e2fsck can take long and must not hold up the rest.
-    if let Err(err) = thread::Builder::new().spawn(storage) {
+    // On its own thread, because e2fsck and the Wi-Fi start take long and must not
+    // hold up the rest.
+    if let Err(err) = thread::Builder::new().spawn(storage_and_network) {
         log(&format!("storage thread failed: {err}"));
     }
     log("boot complete");
@@ -294,13 +313,18 @@ fn read_status() -> Status {
         battery,
         data: if mounted { "mounted" } else { "not mounted" }.into(),
         usb: read(usb::STATE).unwrap_or_else(|err| err.to_string()),
+        wifi: read(crate::network::STATE_FILE).map_or_else(|_| "not started".to_string(), |state| match crate::network::address() {
+            Some(address) => address,
+            None => state,
+        }),
         log: lines[lines.len().saturating_sub(SCREEN_LOG_LINES)..].iter().map(|line| line.to_string()).collect(),
     }
 }
 
-fn storage() {
+fn storage_and_network() {
     match mount_data() {
         Ok(true) => {
+            crate::network::DATA_READY.store(true, Ordering::Release);
             log("data: mounted");
             if let Err(err) = start_persistent_log() {
                 log(&format!("log: not kept across restarts: {err}"));
@@ -310,6 +334,8 @@ fn storage() {
         Ok(false) => log("data: userdata is not ext4, so nothing is saved; format it by hand"),
         Err(err) => log(&format!("data: not mounted, nothing will be saved: {err}")),
     }
+    // Wi-Fi works without /data, but then nothing about the network is kept.
+    crate::network::run();
 }
 
 /// Checks and mounts /data if `userdata` holds ext4. Returns whether it mounted.
@@ -375,7 +401,7 @@ fn wall_clock_text() -> String {
 }
 
 /// A stock program that writes its output and errors to a new file.
-fn logged_command(program: &str, log_path: &str) -> io::Result<Command> {
+pub(crate) fn logged_command(program: &str, log_path: &str) -> io::Result<Command> {
     let log = File::create(log_path)?;
     let mut command = stock_command(program);
     command.stdout(log.try_clone()?).stderr(log);
@@ -449,6 +475,22 @@ impl Platform for KernelPlatform {
         fs::read_to_string(INIT_LOG)
     }
 
+    fn wifi_status(&self) -> io::Result<String> {
+        crate::network::status()
+    }
+
+    fn wifi_join(&self, credentials: &crate::wifi::Credentials) -> io::Result<String> {
+        crate::network::join(credentials)
+    }
+
+    fn wifi_forget(&self) -> io::Result<String> {
+        crate::network::forget()
+    }
+
+    fn dhcp(&self) -> io::Result<String> {
+        crate::network::renew_lease()
+    }
+
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {
         // Output goes to a file instead of a pipe, so that a background program
         // started by the line cannot keep this call waiting.
@@ -468,7 +510,7 @@ impl Platform for KernelPlatform {
 }
 
 /// A stock program with the environment Android gives it.
-fn stock_command(program: &str) -> Command {
+pub(crate) fn stock_command(program: &str) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
@@ -479,10 +521,53 @@ fn stock_command(program: &str) -> Command {
     command
 }
 
+/// Runs `work`, which waits for a child, while the reaper is kept from collecting
+/// that child first.
+pub(crate) fn with_child_waited<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let _waiting = WAITED_CHILDREN.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    work()
+}
+
 /// Runs a program to its end and returns how it ended.
-fn run_child(command: &mut Command) -> io::Result<ExitStatus> {
+pub(crate) fn run_child(command: &mut Command) -> io::Result<ExitStatus> {
     let _waiting = WAITED_CHILDREN.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     command.status()
+}
+
+/// Writes the file bionic reads properties from. Bionic rejects it unless root owns
+/// it and only root can write to it.
+fn write_property_area() -> io::Result<()> {
+    let bytes = crate::properties::build_area(STOCK_PROPERTIES).map_err(io::Error::other)?;
+    fs::write(PROPERTY_AREA, bytes)?;
+    fs::set_permissions(PROPERTY_AREA, fs::Permissions::from_mode(0o444))
+}
+
+/// Makes a writable /etc with links into /system/etc, which stock programs and the
+/// Wi-Fi driver read, and a link to the DNS settings, which change at run time.
+fn prepare_etc() -> io::Result<()> {
+    fs::create_dir_all("/etc")?;
+    for entry in fs::read_dir("/system/etc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != "resolv.conf" {
+            std::os::unix::fs::symlink(entry.path(), Path::new("/etc").join(name))?;
+        }
+    }
+    std::os::unix::fs::symlink(RESOLV_CONF, "/etc/resolv.conf")
+}
+
+/// Makes /dev/log/*, the kernel logger the stock programs write to, so that the
+/// stock `logcat` can read it.
+fn make_logger_devices() -> io::Result<()> {
+    fs::create_dir_all("/dev/log")?;
+    for name in ["main", "system", "events", "radio"] {
+        let dev = fs::read_to_string(format!("/sys/class/misc/log_{name}/dev"))?;
+        let (major, minor) = usb::parse_dev(&dev).ok_or_else(|| io::Error::other(format!("bad device number: {dev}")))?;
+        make_char_device(&format!("/dev/log/{name}"), major, minor, 0o666)?;
+        // The mode passed to mknod is reduced by the umask.
+        fs::set_permissions(format!("/dev/log/{name}"), fs::Permissions::from_mode(0o666))?;
+    }
+    Ok(())
 }
 
 fn mount_system() -> io::Result<()> {
@@ -499,7 +584,7 @@ fn mount_system() -> io::Result<()> {
     std::os::unix::fs::symlink("/system/vendor", "/vendor")
 }
 
-fn cstring(value: &str) -> io::Result<CString> {
+pub(crate) fn cstring(value: &str) -> io::Result<CString> {
     CString::new(value).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
@@ -519,6 +604,20 @@ fn mount_fs(fstype: &str, target: &str) -> io::Result<()> {
 fn makedev(major: u32, minor: u32) -> u64 {
     let (major, minor) = (u64::from(major), u64::from(minor));
     ((major & 0xfffff000) << 32) | ((major & 0x00000fff) << 8) | ((minor & 0xffffff00) << 12) | (minor & 0x000000ff)
+}
+
+pub(crate) fn make_char_device(path: &str, major: u32, minor: u32, permissions: c_uint) -> io::Result<()> {
+    make_device(path, S_IFCHR | permissions, major, minor)
+}
+
+/// Writes a file only root can read, so that a crash cannot leave half of it.
+pub(crate) fn write_private_file(path: &str, contents: &str) -> io::Result<()> {
+    let temporary = format!("{path}.new");
+    let mut file = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&temporary)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    File::open(SETTINGS_DIR)?.sync_all()
 }
 
 fn make_device(path: &str, mode: c_uint, major: u32, minor: u32) -> io::Result<()> {

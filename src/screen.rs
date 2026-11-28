@@ -20,6 +20,7 @@ pub struct Status {
     pub battery: String,
     pub data: String,
     pub usb: String,
+    pub wifi: String,
     /// The newest log lines, oldest first.
     pub log: Vec<String>,
 }
@@ -51,6 +52,7 @@ pub fn draw(canvas: &mut Canvas, width: u32, height: u32, status: &Status) {
         ("BATTERY", status.battery.clone()),
         ("DATA", status.data.clone()),
         ("USB", status.usb.clone()),
+        ("WIFI", status.wifi.clone()),
     ];
     for (label, value) in rows {
         canvas.draw_text(MARGIN, y, ROW_SCALE, label, DIM);
@@ -98,6 +100,7 @@ mod tests {
             battery: "93% charging".into(),
             data: "mounted".into(),
             usb: "CONFIGURED".into(),
+            wifi: "192.168.1.20/24".into(),
             log: (0..200).map(|n| format!("line {n} {}", "x".repeat(100))).collect(),
         };
         draw(&mut canvas, format.width, format.height, &status);
