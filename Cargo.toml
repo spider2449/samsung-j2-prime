@@ -1,0 +1,16 @@
+[package]
+name = "j2-init"
+version = "0.1.0"
+edition = "2021"
+description = "Rust init for the Samsung Galaxy J2 Prime (SM-G532G, MT6737T)"
+publish = false
+
+[workspace]
+members = ["tools/bootimg"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

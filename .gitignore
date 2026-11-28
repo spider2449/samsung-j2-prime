@@ -1,0 +1,5 @@
+# Device-unique backups, and large or third-party downloads.
+phone-tools/backup/
+phone-tools/downloads/
+phone-tools/platform-tools/
+target/

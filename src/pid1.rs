@@ -1,0 +1,345 @@
+//! PID 1 duties: filesystems, device nodes, logging, the USB console and child
+//! reaping.
+//!
+//! The stock 3.18 kernel has no devtmpfs, so `/dev` is a tmpfs populated by hand.
+//! PID 1 must never exit, because that panics the kernel, which restarts the phone
+//! 1 second later (`kernel.panic` is 1).
+//!
+//! Fail-safe: if this process panics or the console cannot start, it restarts the
+//! phone into Download mode, where the stock boot image can be flashed back. The
+//! keys Volume Down + Home + Power reach Download mode too, so the phone stays
+//! recoverable even if this code never runs.
+
+use crate::shell::{self, Platform};
+use crate::usb;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Write};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+extern "C" {
+    fn mount(
+        source: *const c_char,
+        target: *const c_char,
+        fstype: *const c_char,
+        flags: c_ulong,
+        data: *const c_void,
+    ) -> c_int;
+    fn mknod(path: *const c_char, mode: c_uint, dev: u64) -> c_int;
+    fn sethostname(name: *const c_char, length: usize) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn klogctl(kind: c_int, buffer: *mut c_char, length: c_int) -> c_int;
+    fn sync();
+    fn syscall(number: c_long, ...) -> c_long;
+}
+
+const WNOHANG: c_int = 1;
+const S_IFCHR: c_uint = 0o020000;
+const S_IFBLK: c_uint = 0o060000;
+
+const SYSLOG_ACTION_READ_ALL: c_int = 3;
+const SYSLOG_ACTION_CONSOLE_LEVEL: c_int = 8;
+const SYSLOG_ACTION_SIZE_BUFFER: c_int = 10;
+// Only emergencies reach the kernel console. The USB serial driver logs every
+// transfer, and printing those to the console slows the transfers down.
+const CONSOLE_LOG_LEVEL: c_int = 1;
+
+// The reboot syscall number on 32-bit ARM EABI, the only supported target.
+const SYS_REBOOT: c_long = 88;
+const REBOOT_MAGIC1: c_ulong = 0xfee1_dead;
+const REBOOT_MAGIC2: c_ulong = 0x2812_1969;
+const REBOOT_CMD_RESTART: c_ulong = 0x0123_4567;
+const REBOOT_CMD_RESTART2: c_ulong = 0xa1b2_c3d4;
+const REBOOT_CMD_POWER_OFF: c_ulong = 0x4321_fedc;
+/// The argument `adb reboot download` passes to the kernel on this phone.
+const DOWNLOAD_MODE: &str = "download";
+
+const HOSTNAME: &str = "j2";
+const INIT_LOG: &str = "/run/init.log";
+const SERIAL_DEVICE: &str = "/dev/ttyGS0";
+const SERIAL_WAIT_SECONDS: u32 = 30;
+// Must exceed SERIAL_WAIT_SECONDS, so that this only catches a stuck setup.
+const CONSOLE_DEADLINE: Duration = Duration::from_secs(60);
+// Time for the kernel log to settle before the fail-safe restart.
+const FAIL_SAFE_DELAY: Duration = Duration::from_secs(3);
+const BOOT_MODE: &str = "/sys/class/BOOT/BOOT/boot/boot_mode";
+// MediaTek's KERNEL_POWER_OFF_CHARGING: USB was plugged into a powered-off phone.
+// Logged only for now. The A32 restarts normally in this mode.
+const CHARGER_BOOT_MODE: &str = "8";
+
+/// Filesystems as (fstype, mount point). `/dev` must come first for logging.
+const MOUNTS: &[(&str, &str)] = &[
+    ("tmpfs", "/dev"),
+    ("devpts", "/dev/pts"),
+    ("proc", "/proc"),
+    ("sysfs", "/sys"),
+    ("tmpfs", "/run"),
+];
+
+/// Character devices as (path, major, minor, permissions).
+const DEVICES: &[(&str, u32, u32, c_uint)] = &[
+    ("/dev/null", 1, 3, 0o666),
+    ("/dev/zero", 1, 5, 0o666),
+    ("/dev/random", 1, 8, 0o666),
+    ("/dev/urandom", 1, 9, 0o666),
+    ("/dev/kmsg", 1, 11, 0o600),
+    ("/dev/tty", 5, 0, 0o666),
+    ("/dev/console", 5, 1, 0o600),
+    ("/dev/ptmx", 5, 2, 0o666),
+];
+
+/// Partitions made as read-only /dev/NAME nodes, so the console can inspect them.
+/// Nothing in this init writes to any partition.
+const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata"];
+
+static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
+
+/// Boots userspace. Never returns.
+pub fn run() -> ! {
+    // The hook never returns, which stops panic=abort from killing PID 1.
+    std::panic::set_hook(Box::new(|info| fail_safe(&format!("panic: {info}"))));
+
+    // Failures are collected because `/dev/kmsg` does not exist until the device
+    // nodes below have been created.
+    let mut errors = Vec::new();
+    for &(fstype, target) in MOUNTS {
+        if let Err(err) = mount_fs(fstype, target) {
+            errors.push(format!("mount {target} failed: {err}"));
+        }
+    }
+    for &(path, major, minor, perm) in DEVICES {
+        if let Err(err) = make_device(path, S_IFCHR | perm, major, minor) {
+            errors.push(format!("mknod {path} failed: {err}"));
+        }
+    }
+    // SAFETY: the pointer and length describe a valid byte string.
+    if unsafe { sethostname(HOSTNAME.as_ptr().cast(), HOSTNAME.len()) } != 0 {
+        errors.push(format!("hostname failed: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: this klogctl action does not use the buffer argument.
+    if unsafe { klogctl(SYSLOG_ACTION_CONSOLE_LEVEL, ptr::null_mut(), CONSOLE_LOG_LEVEL) } < 0 {
+        errors.push(format!("console log level failed: {}", io::Error::last_os_error()));
+    }
+    if let Err(err) = make_partition_devices() {
+        errors.push(format!("partition devices failed: {err}"));
+    }
+
+    log("starting");
+    for error in &errors {
+        log(error);
+    }
+    log(&crate::probe::report());
+    if fs::read_to_string(BOOT_MODE).is_ok_and(|mode| mode.trim() == CHARGER_BOOT_MODE) {
+        log("charger boot mode");
+    }
+
+    if let Err(err) = thread::Builder::new().spawn(serial_console) {
+        fail_safe(&format!("console thread failed: {err}"));
+    }
+    if let Err(err) = thread::Builder::new().spawn(console_deadline) {
+        log(&format!("console deadline thread failed: {err}"));
+    }
+    log("boot complete");
+    reap_forever()
+}
+
+fn serial_console() {
+    if let Err(err) = usb::enable_serial(Path::new(usb::ANDROID_USB)) {
+        fail_safe(&format!("usb gadget failed: {err}"));
+    }
+    let Some((major, minor)) = wait_for_serial_device() else {
+        fail_safe("usb serial device did not appear");
+    };
+    if let Err(err) = make_device(SERIAL_DEVICE, S_IFCHR | 0o600, major, minor) {
+        fail_safe(&format!("mknod {SERIAL_DEVICE} failed: {err}"));
+    }
+    CONSOLE_READY.store(true, Ordering::Release);
+    let state = fs::read_to_string(usb::STATE).unwrap_or_default();
+    log(&format!("usb serial console ready, usb state {}", state.trim()));
+
+    // Open and read fail while no host is attached, and input ends on
+    // disconnect, so keep retrying for the lifetime of the system.
+    loop {
+        if let Err(err) = serve_shell() {
+            log(&format!("console session ended: {err}"));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn wait_for_serial_device() -> Option<(u32, u32)> {
+    for _ in 0..SERIAL_WAIT_SECONDS {
+        if let Ok(text) = fs::read_to_string(usb::SERIAL_SYSFS_DEV) {
+            return usb::parse_dev(&text);
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    None
+}
+
+fn serve_shell() -> io::Result<()> {
+    let port = OpenOptions::new().read(true).write(true).open(SERIAL_DEVICE)?;
+    let reader = BufReader::new(File::try_clone(&port)?);
+    shell::run(reader, port, &KernelPlatform)
+}
+
+/// Catches a console setup that hangs instead of failing.
+fn console_deadline() {
+    thread::sleep(CONSOLE_DEADLINE);
+    if !CONSOLE_READY.load(Ordering::Acquire) {
+        fail_safe("console setup did not finish");
+    }
+}
+
+/// Restarts into Download mode, where the boot image can be flashed back.
+fn fail_safe(reason: &str) -> ! {
+    log(&format!("fail-safe: {reason}"));
+    thread::sleep(FAIL_SAFE_DELAY);
+    let err = KernelPlatform.reboot(Some(DOWNLOAD_MODE));
+    log(&format!("fail-safe reboot failed: {err}"));
+    park()
+}
+
+struct KernelPlatform;
+
+impl Platform for KernelPlatform {
+    fn kernel_log(&self) -> io::Result<Vec<u8>> {
+        // SAFETY: a null buffer with length 0 is valid for the size query.
+        let size = unsafe { klogctl(SYSLOG_ACTION_SIZE_BUFFER, ptr::null_mut(), 0) };
+        if size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u8; size as usize];
+        // SAFETY: `buffer` is writable for the `size` bytes passed to the kernel.
+        let read = unsafe { klogctl(SYSLOG_ACTION_READ_ALL, buffer.as_mut_ptr().cast(), size) };
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buffer.truncate(read as usize);
+        Ok(buffer)
+    }
+
+    fn reboot(&self, target: Option<&str>) -> io::Error {
+        // SAFETY: `sync` takes no arguments and has no memory safety requirements.
+        unsafe { sync() };
+        let rc = match target.map(cstring) {
+            // SAFETY: this reboot command takes no pointer arguments.
+            None => unsafe { syscall(SYS_REBOOT, REBOOT_MAGIC1, REBOOT_MAGIC2, REBOOT_CMD_RESTART, 0) },
+            // SAFETY: `name` is a valid NUL-terminated string for the call duration.
+            Some(Ok(name)) => unsafe {
+                syscall(SYS_REBOOT, REBOOT_MAGIC1, REBOOT_MAGIC2, REBOOT_CMD_RESTART2, name.as_ptr())
+            },
+            Some(Err(err)) => return err,
+        };
+        if rc < 0 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::other("reboot returned")
+        }
+    }
+
+    fn power_off(&self) -> io::Error {
+        // SAFETY: `sync` takes no arguments and has no memory safety requirements.
+        unsafe { sync() };
+        // SAFETY: this reboot command takes no pointer arguments.
+        unsafe { syscall(SYS_REBOOT, REBOOT_MAGIC1, REBOOT_MAGIC2, REBOOT_CMD_POWER_OFF, 0) };
+        io::Error::last_os_error()
+    }
+
+    fn init_log(&self) -> io::Result<String> {
+        fs::read_to_string(INIT_LOG)
+    }
+}
+
+fn cstring(value: &str) -> io::Result<CString> {
+    CString::new(value).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn mount_fs(fstype: &str, target: &str) -> io::Result<()> {
+    fs::create_dir_all(target)?;
+    let source = cstring(fstype)?;
+    let target = cstring(target)?;
+    // SAFETY: all pointers are valid NUL-terminated strings for the call duration.
+    let rc = unsafe { mount(source.as_ptr(), target.as_ptr(), source.as_ptr(), 0, ptr::null()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn makedev(major: u32, minor: u32) -> u64 {
+    let (major, minor) = (u64::from(major), u64::from(minor));
+    ((major & 0xfffff000) << 32) | ((major & 0x00000fff) << 8) | ((minor & 0xffffff00) << 12) | (minor & 0x000000ff)
+}
+
+fn make_device(path: &str, mode: c_uint, major: u32, minor: u32) -> io::Result<()> {
+    let path = cstring(path)?;
+    // SAFETY: `path` is a valid NUL-terminated string for the call duration.
+    if unsafe { mknod(path.as_ptr(), mode, makedev(major, minor)) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn make_partition_devices() -> io::Result<()> {
+    for entry in fs::read_dir("/sys/class/block")? {
+        let path = entry?.path();
+        let Ok(uevent) = fs::read_to_string(path.join("uevent")) else {
+            continue;
+        };
+        let Some(name) = uevent.lines().find_map(|line| line.strip_prefix("PARTNAME=")) else {
+            continue;
+        };
+        if EXPOSED_PARTITIONS.contains(&name) {
+            let dev = fs::read_to_string(path.join("dev"))?;
+            let (major, minor) =
+                usb::parse_dev(&dev).ok_or_else(|| io::Error::other(format!("bad device number: {dev}")))?;
+            make_device(&format!("/dev/{name}"), S_IFBLK | 0o400, major, minor)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes each line to the kernel log and to /run/init.log. Errors are ignored
+/// because there is nowhere else to report them.
+pub fn log(message: &str) {
+    if let Ok(mut kmsg) = OpenOptions::new().write(true).open("/dev/kmsg") {
+        for line in message.lines() {
+            let _ = writeln!(kmsg, "j2-init: {line}");
+        }
+    }
+    let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
+    let seconds = uptime.split_whitespace().next().unwrap_or("?");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(INIT_LOG) {
+        for line in message.lines() {
+            let _ = writeln!(file, "[{seconds}] {line}");
+        }
+    }
+}
+
+/// Collects exited children, such as orphans re-parented to PID 1.
+fn reap_forever() -> ! {
+    loop {
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is a valid writable c_int for the call duration.
+            if unsafe { waitpid(-1, &mut status, WNOHANG) } <= 0 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn park() -> ! {
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}

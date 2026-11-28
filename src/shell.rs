@@ -1,0 +1,195 @@
+//! The line-based console shell served on the USB serial port.
+//!
+//! It runs without any userspace programs, so the system can be inspected and
+//! restarted even when nothing else works. The kernel tty echoes input, so the
+//! shell itself never does.
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+
+pub const PROMPT: &str = "j2> ";
+
+const HELP: &str = "commands:
+  help                  this list
+  info                  device report
+  ls PATH               list a directory
+  cat PATH              print a file
+  write PATH VALUE      write VALUE to a file, such as a sysfs attribute
+  dmesg [LINES]         kernel log, the last 50 lines by default
+  log                   this init's log
+  reboot [TARGET]       restart; TARGET download or recovery
+  poweroff              power off
+";
+
+/// What the shell needs from the running system, so it can be tested on the host.
+pub trait Platform {
+    fn kernel_log(&self) -> io::Result<Vec<u8>>;
+    /// Restarts, into `target` if given. Returns only on failure.
+    fn reboot(&self, target: Option<&str>) -> io::Error;
+    /// Powers off. Returns only on failure.
+    fn power_off(&self) -> io::Error;
+    fn init_log(&self) -> io::Result<String>;
+}
+
+/// Serves commands until input ends.
+pub fn run(input: impl BufRead, mut out: impl Write, platform: &impl Platform) -> io::Result<()> {
+    write!(out, "{PROMPT}")?;
+    out.flush()?;
+    for line in input.lines() {
+        execute(line?.trim(), &mut out, platform)?;
+        write!(out, "{PROMPT}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Result<()> {
+    let (command, rest) = line.split_once(' ').map_or((line, ""), |(c, r)| (c, r.trim()));
+    match (command, rest) {
+        ("", _) => Ok(()),
+        ("help", _) => write!(out, "{HELP}"),
+        ("info", _) => write!(out, "{}", crate::probe::report()),
+        ("ls", path) => list(if path.is_empty() { "/" } else { path }, out),
+        ("cat", path) if !path.is_empty() => match fs::read(path) {
+            Ok(bytes) => {
+                out.write_all(&bytes)?;
+                if !bytes.ends_with(b"\n") && !bytes.is_empty() {
+                    writeln!(out)?;
+                }
+                Ok(())
+            }
+            Err(err) => writeln!(out, "cat: {path}: {err}"),
+        },
+        ("write", args) => match args.split_once(' ') {
+            Some((path, value)) => match fs::write(path, value) {
+                Ok(()) => Ok(()),
+                Err(err) => writeln!(out, "write: {path}: {err}"),
+            },
+            None => writeln!(out, "usage: write PATH VALUE"),
+        },
+        ("dmesg", count) => {
+            let count = if count.is_empty() { Ok(50) } else { count.parse::<usize>() };
+            match (count, platform.kernel_log()) {
+                (Err(_), _) => writeln!(out, "usage: dmesg [LINES]"),
+                (_, Err(err)) => writeln!(out, "dmesg: {err}"),
+                (Ok(count), Ok(bytes)) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let lines: Vec<&str> = text.lines().collect();
+                    for line in &lines[lines.len().saturating_sub(count)..] {
+                        writeln!(out, "{line}")?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        ("log", _) => match platform.init_log() {
+            Ok(text) => write!(out, "{text}"),
+            Err(err) => writeln!(out, "log: {err}"),
+        },
+        ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
+        ("reboot", target @ ("download" | "recovery")) => {
+            writeln!(out, "reboot failed: {}", platform.reboot(Some(target)))
+        }
+        ("poweroff", _) => writeln!(out, "poweroff failed: {}", platform.power_off()),
+        _ => writeln!(out, "unknown command: {line} (try help)"),
+    }
+}
+
+fn list(path: &str, out: &mut impl Write) -> io::Result<()> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err) => return writeln!(out, "ls: {path}: {err}"),
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let mut name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                name.push('/');
+            }
+            name
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        writeln!(out, "{name}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Fake {
+        reboots: RefCell<Vec<Option<String>>>,
+    }
+
+    impl Platform for Fake {
+        fn kernel_log(&self) -> io::Result<Vec<u8>> {
+            Ok((1..=60).map(|n| format!("line {n}\n")).collect::<String>().into_bytes())
+        }
+        fn reboot(&self, target: Option<&str>) -> io::Error {
+            self.reboots.borrow_mut().push(target.map(str::to_string));
+            io::Error::other("fake")
+        }
+        fn power_off(&self) -> io::Error {
+            io::Error::other("fake")
+        }
+        fn init_log(&self) -> io::Result<String> {
+            Ok("[0.5] started\n".into())
+        }
+    }
+
+    fn session(input: &str, fake: &Fake) -> String {
+        let mut out = Vec::new();
+        run(input.as_bytes(), &mut out, fake).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn prompts_after_every_line() {
+        let text = session("\nhelp\n", &Fake::default());
+        assert_eq!(text.matches(PROMPT).count(), 3);
+        assert!(text.contains("reboot [TARGET]"));
+    }
+
+    #[test]
+    fn dmesg_shows_the_tail() {
+        let text = session("dmesg 2\n", &Fake::default());
+        assert!(text.contains("line 59\nline 60\n"));
+        assert!(!text.contains("line 58"));
+        assert!(session("dmesg\n", &Fake::default()).contains("line 11\n"));
+        assert!(session("dmesg x\n", &Fake::default()).contains("usage"));
+    }
+
+    #[test]
+    fn reboot_accepts_only_known_targets() {
+        let fake = Fake::default();
+        let text = session("reboot\nreboot download\nreboot bootloader\n", &fake);
+        assert_eq!(*fake.reboots.borrow(), vec![None, Some("download".to_string())]);
+        assert!(text.contains("unknown command: reboot bootloader"));
+    }
+
+    #[test]
+    fn reads_writes_and_lists_files() {
+        let dir = std::env::temp_dir().join(format!("j2-shell-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("value");
+        let text = session(&format!("write {} 42\ncat {}\nls {}\n", file.display(), file.display(), dir.display()), &Fake::default());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "42");
+        assert!(text.contains("42\n"));
+        assert!(text.contains("sub/\nvalue\n"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reports_errors_and_unknown_commands() {
+        let text = session("cat /no/such/file\nfrobnicate\nwrite onlypath\n", &Fake::default());
+        assert!(text.contains("cat: /no/such/file:"));
+        assert!(text.contains("unknown command: frobnicate"));
+        assert!(text.contains("usage: write PATH VALUE"));
+    }
+}

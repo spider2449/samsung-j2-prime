@@ -1,0 +1,132 @@
+# samsung-j2-prime
+
+Linux-based system for the Samsung Galaxy J2 Prime: the stock Linux kernel with a
+Rust userspace. It follows [amazing-a32-os](../amazing-a32-os), which does the same
+for an MT6737M phone.
+
+## Device profile
+
+| Item | Value |
+|---|---|
+| Model | SM-G532G (`grandpplte`), CSC THL |
+| SoC | MediaTek MT6737T, 4 Cortex-A53 cores running a 32-bit kernel, at most 1443 MHz |
+| ABI / Rust target | `armeabi-v7a` / `armv7-unknown-linux-musleabihf` |
+| RAM / eMMC | 1.4 GB / 7.3 GiB (Hynix) |
+| Display | 540x960 |
+| OS on the phone | Android 6.0.1, firmware `G532GDXU1ASA5`, security patch 2018-08 |
+| Kernel | Linux 3.18.19, no `/proc/config.gz`, no devtmpfs |
+| Boot state | OEM unlock on, no accounts (no FRP lock). `warranty_bit` stayed 0 after flashing custom boot images |
+| Boot partition | `mmcblk0p14`, 16 MiB |
+| Recovery partition | `mmcblk0p13`, 16 MiB |
+
+## Kernel facts
+
+Read from the running phone.
+
+| Item | Value |
+|---|---|
+| Filesystems | ext2, ext3, ext4, vfat, msdos, exfat, sdfat, iso9660, FUSE, tmpfs, ecryptfs, sdcardfs. No overlay, squashfs or f2fs |
+| Namespaces | `mnt` only |
+| Command line | `console=tty0 console=/dev/null,115200n1 printk.disable_uart=1 root=/dev/ram ...`. There is no working console, so the init starts with stdin, stdout and stderr closed. See Boot image |
+| Built-in initramfs | `dev`, `dev/console`, `root`, unpacked before the boot image's ramdisk |
+| Watchdog | The `wdtk-0` to `wdtk-3` kernel threads kick it every 20 s on their own (`kick Ex WDT` in the kernel log), so the init needs to do nothing. `/proc/wdk` read `2 20 -1 1` under the Rust init; stock Android writes `0 20 30`. MediaTek's `hang_detect` logs `hang_detect disabled` without Android. The Rust init ran 218 s without a reset |
+| USB gadget | `/sys/class/android_usb/android0`, with `acm`. `ttyGS0` is 229:0 |
+| `kernel.panic` | 1, so the phone restarts 1 second after a kernel panic |
+
+Partitions that cannot be restored from firmware and must never be written:
+`nvram` (p2), `nvdata` (p11), `EFS` (p10), `proinfo` (p19), plus Samsung's `PARAM`,
+`PERSISTENT` (FRP), `STEADY` and `efuse`.
+
+## Tools
+
+| Tool | Where | Notes |
+|---|---|---|
+| adb | `phone-tools/platform-tools/adb.exe` | Windows installed Samsung's USB driver (2.21.4.0) on its own. Before that, adb saw the phone only with `ADB_LIBUSB=1` |
+| samloader-rs 2.2.0 | `phone-tools/downloads/samloader-rs/samloader.exe` | By the Magisk author. Downloads firmware from Samsung's servers and flashes in Download mode, in place of Odin. SHA-256 checked against the GitHub release |
+| Stock firmware | `phone-tools/downloads/firmware/` | `G532GDXU1ASA5/G532GOLB1ASA5/G532GDXU1ARC3`, from Samsung FUS. All five `.tar.md5` checked |
+| Magisk 30.7 | `phone-tools/downloads/magisk/` | The last release for Android 6; 31.1 needs Android 7 |
+
+The older Python `samloader` no longer works: Samsung changed the FUS keys, so the
+nonce decrypts to garbage.
+
+## Root and backups
+
+The phone runs Android with Magisk when the Magisk-patched stock boot image,
+`phone-tools/downloads/firmware/magisk-boot.img`, is on the boot partition. The
+Magisk app's "Select and patch a file" opens no file picker on this phone, so the
+image was patched in `adb shell` with `boot_patch.sh` and the binaries from the APK.
+Shell must be allowed in Magisk's Superuser list.
+
+`scripts/backup-partitions.sh` copies every partition except `system`, `userdata` and
+`cache`, plus `mmcblk0boot0` and `mmcblk0boot1`, to `phone-tools/backup/partitions`.
+Each image is kept only if its MD5 matches one computed on the phone. `nvram`,
+`nvdata`, `proinfo`, `EFS` and `PERSISTENT` were read a second time and matched.
+Backups stay out of git.
+
+## Build and test
+
+```bash
+cargo test-host               # host tests for the init and the image tool
+scripts/build-image.sh        # target/j2-boot.img; never touches the phone
+scripts/flash-boot.sh target/j2-boot.img
+```
+
+`scripts/flash-boot.sh IMAGE` reboots to Download mode from Android if needed and
+flashes IMAGE to `BOOT` with samloader-rs. To go back to Android with root:
+
+```bash
+scripts/flash-boot.sh phone-tools/downloads/firmware/magisk-boot.img
+```
+
+Never run `samloader detect` before flashing: the next handshake then fails until
+the phone is restarted.
+
+The binary only prints a read-only report when it is not PID 1, so it can be tried
+under Android first with `adb push` and `adb shell`.
+
+## Boot image
+
+`target/j2-boot.img` is the stock image with its ramdisk replaced:
+
+- The kernel and the device tree section (header offset 40, 485376 bytes) are kept.
+- The ramdisk holds `/init`, the mount points, and `/dev/console` and `/dev/null`.
+- Samsung's signature is dropped, but the `SEANDROIDENFORCE` marker is kept, padded
+  to a page, as Magisk does.
+
+`/dev/null` is required. The kernel has no working console, so opening
+`/dev/console` fails and the init starts with fds 0 to 2 closed. Rust's startup then
+opens `/dev/null` for them and calls `abort()` if it cannot. The first image had no
+`/dev/null`: the init died before `main`, the kernel panicked and the phone restarted
+in a loop, before USB came up and before the fail-safe could run.
+
+## Behavior
+
+As PID 1 the init mounts `/dev`, `/dev/pts`, `/proc`, `/sys` and `/run`, makes the
+basic device nodes and read-only nodes for `boot`, `recovery`, `system` and
+`userdata`, and logs to the kernel log and `/run/init.log`. It writes to no
+partition.
+
+It starts a serial console on USB as 0e8d:2007, a CDC ACM device that Windows binds
+to its own `usbser` driver. The stock `acm` ID, 04e8:685d, is also Download mode's.
+The console appeared on the PC 19 seconds after flashing, and the init started at
+0.84 seconds of uptime.
+
+```powershell
+scripts/console.ps1 -Lines 'info','log','dmesg 50'
+```
+
+Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
+`reboot [download|recovery]`, `poweroff`.
+
+## Fail-safe
+
+If the init panics, the USB gadget fails, or the console is not ready within 60
+seconds, the init restarts the phone into Download mode, where the boot partition
+can be flashed again.
+
+If nothing else works, such as a boot loop that starts before the init: take out the
+battery, put it back, and hold Volume Down + Home + Power until the warning screen,
+then press Volume Up.
+
+Samsung has no fastboot, so the A32's RAM boot is not possible: every test is a flash
+of the boot partition.
