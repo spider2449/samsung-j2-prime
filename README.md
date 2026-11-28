@@ -63,6 +63,28 @@ Each image is kept only if its MD5 matches one computed on the phone. `nvram`,
 `nvdata`, `proinfo`, `EFS` and `PERSISTENT` were read a second time and matched.
 Backups stay out of git.
 
+## Storage
+
+`userdata` was formatted as ext4 on 2026-11-28, which erased Android's encrypted
+data, and is mounted on `/data`. Going back to Android would likely make it ask for
+a reset, which would erase `/data` again.
+
+The init reads the superblock and only runs `e2fsck -p` and mounts `/data` when it
+finds the ext magic. It never formats, so a passing fault cannot erase `/data`; if
+the mount fails, the system runs and saves nothing. Formatting is a manual step, on
+the console, after checking that `/sys/class/block/mmcblk0p29/uevent` says
+`PARTNAME=userdata`:
+
+```text
+sh mke2fs -t ext4 -L j2data /dev/userdata
+```
+
+That took a few seconds and gave 3.5 GB free. Log lines go to
+`/data/j2/log/init.log` once `/data` is mounted, at 0.93 s of uptime, beginning
+with the lines of the session so far. A log over 1 MiB is moved to `init.log.1`.
+The clock comes from the RTC, which read 2016-01-01, so dates are wrong until
+something sets the time.
+
 ## Build and test
 
 ```bash
