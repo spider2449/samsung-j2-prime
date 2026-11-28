@@ -146,7 +146,7 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
 `sh LINE`, `wifi`, `wifi join`, `wifi forget`, `dhcp`, `alpine LINE`,
-`recv NEW_FILE PORT`, `reboot [download|recovery]`, `poweroff`.
+`recv NEW_FILE PORT`, `screen on|off`, `reboot [download|recovery]`, `poweroff`.
 
 ## Status page
 
@@ -163,6 +163,39 @@ scripts/screenshot.ps1 -OutFile screen.png
 
 reads the framebuffer over the console, compressed with the stock `gzip` and encoded
 with `toybox base64`, which has no link of its own.
+
+## Power key
+
+The key is on the keypad input device `mtk-kpd`, which also reports Home and both
+volume keys. A short press turns the backlight off or on, and `screen on|off` on the
+console does the same. The page is not drawn while the backlight is off, and is
+redrawn at once when it turns on. The panel itself stays powered, as on the A32.
+Holding the key for 3 seconds powers the phone off. Tested by hand on 2026-11-29:
+two short presses turned the screen off and on, and a long press powered off.
+
+### Charger mode
+
+With USB plugged in, the phone does not stay off: the bootloader starts the kernel
+again at once with `androidboot.mode=charger` on the command line. `boot_mode`
+then reads 10, not MediaTek's usual 8. Before the init knew this, a power off with
+USB came straight back as a full system.
+
+In charger mode the init only charges, as Android does. It draws a charging page
+instead of the status page: a battery filled to the level, red below 15%, with the
+percentage and the kernel's battery status. While charging, a dimmer band sweeps
+from the level to full every 3 seconds, at 2 frames a second. The page turns off
+after 15 seconds, and a short press shows it again. The bootloader's own static
+battery picture shows only until the init starts. Wi-Fi, the firewall and SSH do
+not start. `/data` is still mounted for the log, and the USB console still runs,
+so `reboot download` still works. Holding the key
+for 3 seconds restarts, and the bootloader then starts normally. Unplugging USB
+powers off, after 3 readings 2 seconds apart without `usb` or `ac` online, so a
+glitch does not end the charge.
+
+Tested on 2026-11-29 from the console: `poweroff` with USB came back in charger
+mode with no `sshd` and the battery `Charging`; `reboot` from there came back in
+boot mode 0 with Wi-Fi and SSH. A screenshot showed the charging page at 93%
+with the band partway up.
 
 ## Wi-Fi
 

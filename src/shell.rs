@@ -26,6 +26,7 @@ const HELP: &str = "commands:
   alpine LINE           run LINE with the shell of Alpine in /data/alpine
   recv NEW_FILE PORT    save one TCP connection's data, unauthenticated;
                         check it with sha1sum afterwards
+  screen on|off         turn the backlight on or off, as the power key does
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -38,6 +39,8 @@ pub trait Platform {
     /// Powers off. Returns only on failure.
     fn power_off(&self) -> io::Error;
     fn init_log(&self) -> io::Result<String>;
+    /// Turns the backlight on or off.
+    fn set_screen(&self, on: bool);
     /// Runs a line with the stock shell and returns its output.
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>>;
     fn wifi_status(&self) -> io::Result<String>;
@@ -145,6 +148,14 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
         ("reboot", target @ ("download" | "recovery")) => {
             writeln!(out, "reboot failed: {}", platform.reboot(Some(target)))
         }
+        ("screen", "on") => {
+            platform.set_screen(true);
+            Ok(())
+        }
+        ("screen", "off") => {
+            platform.set_screen(false);
+            Ok(())
+        }
         ("poweroff", _) => writeln!(out, "poweroff failed: {}", platform.power_off()),
         _ => writeln!(out, "unknown command: {line} (try help)"),
     }
@@ -188,6 +199,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         reboots: RefCell<Vec<Option<String>>>,
+        screens: RefCell<Vec<bool>>,
     }
 
     impl Platform for Fake {
@@ -203,6 +215,9 @@ mod tests {
         }
         fn init_log(&self) -> io::Result<String> {
             Ok("[0.5] started\n".into())
+        }
+        fn set_screen(&self, on: bool) {
+            self.screens.borrow_mut().push(on);
         }
         fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {
             Ok(format!("ran {line}").into_bytes())
@@ -255,6 +270,14 @@ mod tests {
         let text = session("reboot\nreboot download\nreboot bootloader\n", &fake);
         assert_eq!(*fake.reboots.borrow(), vec![None, Some("download".to_string())]);
         assert!(text.contains("unknown command: reboot bootloader"));
+    }
+
+    #[test]
+    fn screen_takes_on_or_off() {
+        let fake = Fake::default();
+        let text = session("screen off\nscreen on\nscreen dim\n", &fake);
+        assert_eq!(*fake.screens.borrow(), vec![false, true]);
+        assert!(text.contains("unknown command: screen dim"));
     }
 
     #[test]

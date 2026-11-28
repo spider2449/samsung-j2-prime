@@ -12,8 +12,10 @@
 //! while restarts it normally instead, and so does a service that stops making
 //! progress or a saved network that stays lost, as decided in `watchdog`.
 
+use crate::charger;
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
+use crate::input::{self, Action, PowerKey, EVENT_LEN};
 use crate::screen::{self, Status};
 use crate::shell::{self, Platform};
 use crate::storage;
@@ -22,7 +24,8 @@ use crate::watchdog::{self, NetworkWatch, Service};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::os::fd::AsRawFd;
+use std::os::raw::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -46,7 +49,17 @@ extern "C" {
     fn klogctl(kind: c_int, buffer: *mut c_char, length: c_int) -> c_int;
     fn sync();
     fn syscall(number: c_long, ...) -> c_long;
+    fn poll(fds: *mut PollFd, count: c_ulong, timeout_ms: c_int) -> c_int;
 }
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+const POLLIN: c_short = 1;
 
 const WNOHANG: c_int = 1;
 const MS_RDONLY: c_ulong = 1;
@@ -79,10 +92,10 @@ const SERIAL_WAIT_SECONDS: u32 = 30;
 const CONSOLE_DEADLINE: Duration = Duration::from_secs(60);
 // Time for the kernel log to settle before the fail-safe restart.
 const FAIL_SAFE_DELAY: Duration = Duration::from_secs(3);
-const BOOT_MODE: &str = "/sys/class/BOOT/BOOT/boot/boot_mode";
-// MediaTek's KERNEL_POWER_OFF_CHARGING: USB was plugged into a powered-off phone.
-// Logged only for now. The A32 restarts normally in this mode.
-const CHARGER_BOOT_MODE: &str = "8";
+const CMDLINE: &str = "/proc/cmdline";
+const USB_ONLINE: &str = "/sys/class/power_supply/usb/online";
+const AC_ONLINE: &str = "/sys/class/power_supply/ac/online";
+const CHARGER_CHECK: Duration = Duration::from_secs(2);
 
 /// Filesystems as (fstype, mount point). `/dev` must come first for logging.
 const MOUNTS: &[(&str, &str)] = &[
@@ -160,6 +173,13 @@ const BACKLIGHT: &str = "/sys/class/leds/lcd-backlight/brightness";
 /// Out of 255. Low, because the page is text and the phone is usually on USB.
 const BACKLIGHT_LEVEL: &str = "80";
 const SCREEN_INTERVAL: Duration = Duration::from_secs(2);
+/// In charger mode the charging page animates, and turns off by itself, as on Android.
+const CHARGER_FRAME: Duration = Duration::from_millis(500);
+const CHARGER_SCREEN_TIME: Duration = Duration::from_secs(15);
+/// The keypad, which reports Home, Volume Up and Down, and Power.
+const SYS_INPUT: &str = "/sys/class/input";
+const KEYPAD_NAME: &str = "mtk-kpd";
+const KEYPAD_DEVICE: &str = "/dev/keypad";
 const SCREEN_LOG_LINES: usize = 40;
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
@@ -182,6 +202,14 @@ static STARTED: OnceLock<Instant> = OnceLock::new();
 /// Each service's last heartbeat, as whole seconds since `STARTED` plus one, by
 /// `Service::index`. Zero means not watched.
 static HEARTBEATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Started by the bootloader in charger mode, so only charging until the power key.
+static CHARGING_ONLY: AtomicBool = AtomicBool::new(false);
+/// Whether the backlight is on and the status page is drawn.
+static SCREEN_ON: AtomicBool = AtomicBool::new(true);
+/// When the screen last turned on, in milliseconds since `STARTED`.
+static SCREEN_ON_AT: AtomicU64 = AtomicU64::new(0);
+/// The thread that draws the page, woken when the screen turns on.
+static SCREEN_THREAD: OnceLock<thread::Thread> = OnceLock::new();
 
 /// Boots userspace. Never returns.
 pub fn run() -> ! {
@@ -245,8 +273,11 @@ pub fn run() -> ! {
     if let Some(fault) = FAULT {
         log(&format!("watchdog: test image with fault {fault}, do not leave it flashed"));
     }
-    if fs::read_to_string(BOOT_MODE).is_ok_and(|mode| mode.trim() == CHARGER_BOOT_MODE) {
-        log("charger boot mode");
+    let charging_only = fs::read_to_string(CMDLINE).is_ok_and(|text| charger::is_charger_boot(&text));
+    if charging_only {
+        // Looks off and only charges. The console stays, as the way back to Download mode.
+        log("charger mode: charging page, no Wi-Fi or SSH; hold the power key to start");
+        CHARGING_ONLY.store(true, Ordering::Release);
     }
 
     if let Err(err) = thread::Builder::new().spawn(serial_console) {
@@ -255,12 +286,19 @@ pub fn run() -> ! {
     if let Err(err) = thread::Builder::new().spawn(console_deadline) {
         log(&format!("console deadline thread failed: {err}"));
     }
-    if let Err(err) = thread::Builder::new().spawn(crate::alpine::ssh_service) {
+    if charging_only {
+        if let Err(err) = thread::Builder::new().spawn(charger_service) {
+            log(&format!("charger thread failed: {err}"));
+        }
+    } else if let Err(err) = thread::Builder::new().spawn(crate::alpine::ssh_service) {
         log(&format!("ssh thread failed: {err}"));
     }
     // A display failure leaves the console usable.
     if let Err(err) = thread::Builder::new().spawn(status_screen) {
         log(&format!("screen thread failed: {err}"));
+    }
+    if let Err(err) = thread::Builder::new().spawn(power_key) {
+        log(&format!("power key thread failed: {err}"));
     }
     // On its own thread, because e2fsck and the Wi-Fi start take long and must not
     // hold up the rest.
@@ -317,7 +355,8 @@ fn watchdog_service() {
             restart(&format!("{} made no progress for {} s", service.name(), silent.as_secs()));
         }
 
-        if !crate::network::DATA_READY.load(Ordering::Acquire) {
+        // In charger mode there is no network to lose.
+        if !crate::network::DATA_READY.load(Ordering::Acquire) || CHARGING_ONLY.load(Ordering::Acquire) {
             continue;
         }
         let restarts = *network_restarts.get_or_insert_with(|| {
@@ -449,16 +488,138 @@ fn run_status_screen() -> io::Result<()> {
     let format = framebuffer.format();
     log(&format!("screen: {}x{}, stride {}", format.width, format.height, format.stride));
     let mut canvas = Canvas::new(format);
+    let _ = SCREEN_THREAD.set(thread::current());
+    let mut frame = 0u32;
     loop {
         heartbeat(Service::Screen);
         if FAULT == Some("stall") {
             log("screen: injected stall");
             park();
         }
-        screen::draw(&mut canvas, format.width, format.height, &read_status());
-        framebuffer.present(canvas.pixels())?;
-        thread::sleep(SCREEN_INTERVAL);
+        let charging_only = CHARGING_ONLY.load(Ordering::Acquire);
+        let lit_for = since_start().saturating_sub(Duration::from_millis(SCREEN_ON_AT.load(Ordering::Acquire)));
+        if charging_only && SCREEN_ON.load(Ordering::Acquire) && lit_for > CHARGER_SCREEN_TIME {
+            set_screen(false);
+        }
+        // Nothing is drawn while the backlight is off. Turning it on wakes this
+        // thread, so the page is fresh at once.
+        if SCREEN_ON.load(Ordering::Acquire) {
+            if charging_only {
+                frame = frame.wrapping_add(1);
+                screen::draw_charging(&mut canvas, format.width, format.height, &read_charging(frame));
+            } else {
+                screen::draw(&mut canvas, format.width, format.height, &read_status());
+            }
+            framebuffer.present(canvas.pixels())?;
+        }
+        thread::park_timeout(if charging_only { CHARGER_FRAME } else { SCREEN_INTERVAL });
     }
+}
+
+fn read_charging(frame: u32) -> screen::Charging {
+    let read = |path: &str| fs::read_to_string(path).map(|text| text.trim().to_string()).unwrap_or_default();
+    screen::Charging { percent: read(BATTERY_CAPACITY).parse().unwrap_or(0), state: read(BATTERY_STATUS), frame }
+}
+
+/// Turns the backlight on or off. The panel itself stays powered, as on the A32.
+fn set_screen(on: bool) {
+    if on {
+        SCREEN_ON_AT.store(since_start().as_millis() as u64, Ordering::Release);
+    }
+    SCREEN_ON.store(on, Ordering::Release);
+    let level = if on { BACKLIGHT_LEVEL } else { "0" };
+    if let Err(err) = fs::write(BACKLIGHT, level) {
+        log(&format!("screen: backlight: {err}"));
+    }
+    if let Some(screen) = SCREEN_THREAD.get() {
+        screen.unpark();
+    }
+}
+
+/// In charger mode, powers off once the charger is unplugged, because otherwise the
+/// phone would run on its battery while looking off.
+fn charger_service() {
+    let read = |path: &str| fs::read_to_string(path).is_ok_and(|text| charger::online(&text));
+    let mut unplug = charger::Unplug::default();
+    loop {
+        thread::sleep(CHARGER_CHECK);
+        if unplug.update(read(USB_ONLINE) || read(AC_ONLINE)) {
+            log("charger mode: charger unplugged, powering off");
+            let err = KernelPlatform.power_off();
+            log(&format!("power off failed: {err}"));
+        }
+    }
+}
+
+/// Runs the power key. A failure leaves the console and the screen usable.
+fn power_key() {
+    if let Err(err) = run_power_key() {
+        log(&format!("power key: stopped: {err}"));
+    }
+}
+
+fn run_power_key() -> io::Result<()> {
+    let (major, minor) = find_input_device(KEYPAD_NAME)?;
+    make_device(KEYPAD_DEVICE, S_IFCHR | 0o600, major, minor)?;
+    let mut device = File::open(KEYPAD_DEVICE)?;
+    log("power key: ready");
+
+    let start = Instant::now();
+    let mut key = PowerKey::default();
+    loop {
+        let timeout = key.wait_limit(start.elapsed());
+        let action = if wait_readable(&device, timeout)? {
+            let mut raw = [0u8; EVENT_LEN];
+            device.read_exact(&mut raw)?;
+            input::parse_event(&raw).and_then(|event| key.event(event, start.elapsed()))
+        } else {
+            key.tick(start.elapsed())
+        };
+        match action {
+            Some(Action::ToggleScreen) => set_screen(!SCREEN_ON.load(Ordering::Acquire)),
+            // As under Android, holding the key on a charging phone starts it.
+            Some(Action::PowerOff) if CHARGING_ONLY.load(Ordering::Acquire) => {
+                log("power key: leaving charger mode, restarting");
+                let err = KernelPlatform.reboot(None);
+                log(&format!("restart failed: {err}"));
+            }
+            Some(Action::PowerOff) => {
+                log("power key: powering off");
+                let err = KernelPlatform.power_off();
+                log(&format!("power off failed: {err}"));
+            }
+            None => {}
+        }
+    }
+}
+
+fn find_input_device(wanted: &str) -> io::Result<(u32, u32)> {
+    for entry in fs::read_dir(SYS_INPUT)? {
+        let path = entry?.path();
+        let matches = fs::read_to_string(path.join("device/name")).is_ok_and(|name| name.trim() == wanted);
+        // `inputN` entries also match, but only `eventN` entries have `dev`.
+        if matches {
+            if let Ok(dev) = fs::read_to_string(path.join("dev")) {
+                return usb::parse_dev(&dev).ok_or_else(|| io::Error::other(format!("bad device number: {dev}")));
+            }
+        }
+    }
+    Err(io::Error::other(format!("{wanted} not found")))
+}
+
+/// Returns whether `file` has data before the timeout. `None` waits forever.
+fn wait_readable(file: &File, timeout: Option<Duration>) -> io::Result<bool> {
+    let mut entry = PollFd { fd: file.as_raw_fd(), events: POLLIN, revents: 0 };
+    // Round up, so that a long press is not reported a moment too early and
+    // then polled again with a timeout of zero.
+    let timeout_ms = timeout.map_or(-1, |limit| limit.as_millis() as c_int + 1);
+    // SAFETY: `entry` is one valid pollfd for the duration of the call.
+    let ready = unsafe { poll(&mut entry, 1, timeout_ms) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(err) };
+    }
+    Ok(ready > 0)
 }
 
 fn read_status() -> Status {
@@ -499,6 +660,9 @@ fn storage_and_network() {
         // Never formatted here: that would erase /data after any passing fault.
         Ok(false) => log("data: userdata is not ext4, so nothing is saved; format it by hand"),
         Err(err) => log(&format!("data: not mounted, nothing will be saved: {err}")),
+    }
+    if CHARGING_ONLY.load(Ordering::Acquire) {
+        return;
     }
     // Before the network starts. SSH stays off if this fails.
     match crate::alpine::apply_firewall() {
@@ -644,6 +808,10 @@ impl Platform for KernelPlatform {
 
     fn init_log(&self) -> io::Result<String> {
         fs::read_to_string(INIT_LOG)
+    }
+
+    fn set_screen(&self, on: bool) {
+        set_screen(on);
     }
 
     fn wifi_status(&self) -> io::Result<String> {

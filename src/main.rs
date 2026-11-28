@@ -9,11 +9,15 @@ mod alpine;
 // The DHCP server half is for a USB network, not ported yet.
 #[allow(dead_code)]
 mod dhcp;
+#[cfg(any(target_os = "linux", test))]
+mod charger;
 // Copied from amazing-a32-os, which uses more of its drawing helpers.
 #[allow(dead_code)]
 mod display;
 #[cfg(target_os = "linux")]
 mod fb;
+#[cfg(any(target_os = "linux", test))]
+mod input;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
