@@ -20,10 +20,12 @@ pub enum Service {
     Network,
     /// Starts `sshd` and checks every 5 seconds that it still runs.
     Ssh,
+    /// Logs the battery and powers off when it is empty, once a minute.
+    Power,
 }
 
 impl Service {
-    pub const ALL: [Service; 4] = [Service::Reaper, Service::Screen, Service::Network, Service::Ssh];
+    pub const ALL: [Service; 5] = [Service::Reaper, Service::Screen, Service::Network, Service::Ssh, Service::Power];
 
     pub fn index(self) -> usize {
         self as usize
@@ -35,6 +37,7 @@ impl Service {
             Service::Screen => "screen",
             Service::Network => "network",
             Service::Ssh => "ssh",
+            Service::Power => "power",
         }
     }
 
@@ -42,7 +45,7 @@ impl Service {
     /// loop's longest normal round, because a needless restart also costs service.
     pub fn limit(self) -> Duration {
         match self {
-            Service::Reaper | Service::Screen | Service::Ssh => Duration::from_secs(180),
+            Service::Reaper | Service::Screen | Service::Ssh | Service::Power => Duration::from_secs(180),
             Service::Network => Duration::from_secs(600),
         }
     }
@@ -51,7 +54,7 @@ impl Service {
 /// Finds a service whose last heartbeat is older than its limit. `beats` holds the
 /// time of each service's last heartbeat, by `Service::index`, or `None` for a
 /// service that has not started or has stopped on purpose.
-pub fn stalled(beats: &[Option<Duration>; 4], now: Duration) -> Option<(Service, Duration)> {
+pub fn stalled(beats: &[Option<Duration>; 5], now: Duration) -> Option<(Service, Duration)> {
     Service::ALL.into_iter().find_map(|service| {
         let silent = now.saturating_sub(beats[service.index()]?);
         (silent > service.limit()).then_some((service, silent))
@@ -114,7 +117,7 @@ mod tests {
 
     #[test]
     fn finds_only_a_service_past_its_limit() {
-        let mut beats = [None; 4];
+        let mut beats = [None; 5];
         assert_eq!(stalled(&beats, s(10_000)), None);
         beats[Service::Screen.index()] = Some(s(1000));
         beats[Service::Network.index()] = Some(s(1000));
@@ -127,7 +130,7 @@ mod tests {
 
     #[test]
     fn a_heartbeat_from_after_now_is_not_a_stall() {
-        let beats = [Some(s(50)), None, None, None];
+        let beats = [Some(s(50)), None, None, None, None];
         assert_eq!(stalled(&beats, s(10)), None);
     }
 

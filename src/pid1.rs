@@ -12,6 +12,7 @@
 //! while restarts it normally instead, and so does a service that stops making
 //! progress or a saved network that stays lost, as decided in `watchdog`.
 
+use crate::battery;
 use crate::charger;
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
@@ -183,6 +184,13 @@ const KEYPAD_DEVICE: &str = "/dev/keypad";
 const SCREEN_LOG_LINES: usize = 40;
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
+const BATTERY_UEVENT: &str = "/sys/class/power_supply/battery/uevent";
+const POWER_CHECK: Duration = Duration::from_secs(60);
+const POWER_CHECK_EARLY: Duration = Duration::from_secs(5);
+// A battery line in the persistent log this often, which records battery life.
+const POWER_LOG_INTERVAL: Duration = Duration::from_secs(15 * 60);
+// A test image raises the empty threshold, to try the power off on a full battery.
+const EMPTY_PERCENT_TEST: Option<&str> = option_env!("J2_EMPTY_PERCENT");
 
 /// Partitions made as /dev/NAME nodes, for the console and for mounting /system and
 /// /data. Only `userdata` is written to, through the filesystem mounted on /data.
@@ -201,7 +209,7 @@ static PERSISTENT_LOG_ON: Mutex<bool> = Mutex::new(false);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 /// Each service's last heartbeat, as whole seconds since `STARTED` plus one, by
 /// `Service::index`. Zero means not watched.
-static HEARTBEATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static HEARTBEATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// Started by the bootloader in charger mode, so only charging until the power key.
 static CHARGING_ONLY: AtomicBool = AtomicBool::new(false);
 /// Whether the backlight is on and the status page is drawn.
@@ -296,6 +304,9 @@ pub fn run() -> ! {
     // A display failure leaves the console usable.
     if let Err(err) = thread::Builder::new().spawn(status_screen) {
         log(&format!("screen thread failed: {err}"));
+    }
+    if let Err(err) = thread::Builder::new().spawn(power_service) {
+        log(&format!("power thread failed: {err}"));
     }
     if let Err(err) = thread::Builder::new().spawn(power_key) {
         log(&format!("power key thread failed: {err}"));
@@ -539,15 +550,57 @@ fn set_screen(on: bool) {
 /// In charger mode, powers off once the charger is unplugged, because otherwise the
 /// phone would run on its battery while looking off.
 fn charger_service() {
-    let read = |path: &str| fs::read_to_string(path).is_ok_and(|text| charger::online(&text));
     let mut unplug = charger::Unplug::default();
     loop {
         thread::sleep(CHARGER_CHECK);
-        if unplug.update(read(USB_ONLINE) || read(AC_ONLINE)) {
+        if unplug.update(charger_attached()) {
             log("charger mode: charger unplugged, powering off");
             let err = KernelPlatform.power_off();
             log(&format!("power off failed: {err}"));
         }
+    }
+}
+
+fn charger_attached() -> bool {
+    let read = |path: &str| fs::read_to_string(path).is_ok_and(|text| charger::online(&text));
+    read(USB_ONLINE) || read(AC_ONLINE)
+}
+
+/// Logs the battery, and powers off cleanly on an empty battery, before the voltage
+/// falls far enough to cut power in the middle of a write. Runs in charger mode too,
+/// where it records the charge.
+fn power_service() {
+    let empty_percent = EMPTY_PERCENT_TEST.and_then(|text| text.parse().ok()).unwrap_or(battery::EMPTY_PERCENT);
+    if EMPTY_PERCENT_TEST.is_some() {
+        log(&format!("power: test image, empty at {empty_percent}%, do not leave it flashed"));
+    }
+    let mut monitor = battery::Monitor::default();
+    let mut next_log = Duration::ZERO;
+    loop {
+        heartbeat(Service::Power);
+        let reading = match fs::read_to_string(BATTERY_UEVENT) {
+            Ok(text) => battery::Reading::parse(&text, charger_attached()),
+            Err(err) => {
+                log(&format!("power: {BATTERY_UEVENT}: {err}, stopped"));
+                retire(Service::Power);
+                return;
+            }
+        };
+        if !reading.is_ready() {
+            thread::sleep(POWER_CHECK_EARLY);
+            continue;
+        }
+        let now = since_start();
+        let events = monitor.update(&reading, empty_percent);
+        if events.contains(&battery::Event::Empty) {
+            log(&format!("power: battery empty, powering off: {}", reading.describe()));
+            let err = KernelPlatform.power_off();
+            log(&format!("power: power off failed: {err}"));
+        } else if events.contains(&battery::Event::Changed) || now >= next_log {
+            log(&format!("power: {}", reading.describe()));
+            next_log = now + POWER_LOG_INTERVAL;
+        }
+        thread::sleep(POWER_CHECK);
     }
 }
 

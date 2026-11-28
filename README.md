@@ -197,6 +197,43 @@ mode with no `sshd` and the battery `Charging`; `reboot` from there came back in
 boot mode 0 with Wi-Fi and SSH. A screenshot showed the charging page at 93%
 with the band partway up.
 
+## Battery
+
+The battery driver is Samsung's `sec_battery`, with an S2MU005 charger and fuel
+gauge, not MediaTek's battery driver as on the A32, so the A32's file names do not
+apply. `/sys/class/power_supply/battery/uevent` gives every value in one read:
+
+| Key | Meaning | Read in charger mode on 2026-11-29 |
+|---|---|---|
+| `POWER_SUPPLY_STATUS` | `Charging`, `Full`, `Discharging`, `Not charging` | `Charging` |
+| `POWER_SUPPLY_HEALTH` | `Good`, `Overheat`, ... | `Good` |
+| `POWER_SUPPLY_CAPACITY` | Fuel gauge estimate, % | `96` |
+| `POWER_SUPPLY_VOLTAGE_NOW` | µV | `4250000` |
+| `POWER_SUPPLY_CURRENT_NOW` | mA | `61` |
+| `POWER_SUPPLY_TEMP` | 0.1 °C | `275` |
+| `POWER_SUPPLY_ONLINE` | Samsung's cable type, not 0 or 1 | `4` on USB |
+
+Whether a charger is attached comes from `usb/online` and `ac/online` instead.
+
+The init reads the battery once a minute, in charger mode too. It logs a `power:`
+line at the first reading, whenever the charger, the status or the health
+changes, and otherwise every 15 minutes, so the persistent log records battery
+life and charging. Off the charger, two readings in a row at or below 3%, or
+below 3400 mV, power the phone off cleanly, before the voltage falls far enough to
+cut power in the middle of a write. The watchdog restarts the phone if this loop
+stops.
+
+```sh
+J2_EMPTY_PERCENT=100 scripts/build-image.sh   # any battery counts as empty
+```
+
+Tested on 2026-11-29: the normal image logged
+`power: 94% Charging, health Good, 4201 mV, -407 mA, 27.2 C, charger attached` at
+5.9 s. The current was -407 mA during the Wi-Fi start with `Charging` status, and
++61 mA idle in charger mode at 96%, so the sign seems to be into the battery, but
+that is not confirmed. The power off on an empty battery is only unit tested so
+far; the power off call itself is the one the power key uses.
+
 ## Wi-Fi
 
 The init starts Wi-Fi by itself once `/data` has been tried, with the stock programs
