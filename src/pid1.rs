@@ -215,6 +215,9 @@ pub fn run() -> ! {
     if let Err(err) = thread::Builder::new().spawn(console_deadline) {
         log(&format!("console deadline thread failed: {err}"));
     }
+    if let Err(err) = thread::Builder::new().spawn(crate::alpine::ssh_service) {
+        log(&format!("ssh thread failed: {err}"));
+    }
     // A display failure leaves the console usable.
     if let Err(err) = thread::Builder::new().spawn(status_screen) {
         log(&format!("screen thread failed: {err}"));
@@ -317,6 +320,7 @@ fn read_status() -> Status {
             Some(address) => address,
             None => state,
         }),
+        ssh: if crate::alpine::ssh_running() { "running" } else { "off" }.into(),
         log: lines[lines.len().saturating_sub(SCREEN_LOG_LINES)..].iter().map(|line| line.to_string()).collect(),
     }
 }
@@ -333,6 +337,11 @@ fn storage_and_network() {
         // Never formatted here: that would erase /data after any passing fault.
         Ok(false) => log("data: userdata is not ext4, so nothing is saved; format it by hand"),
         Err(err) => log(&format!("data: not mounted, nothing will be saved: {err}")),
+    }
+    // Before the network starts. SSH stays off if this fails.
+    match crate::alpine::apply_firewall() {
+        Ok(()) => log("firewall: ready"),
+        Err(err) => log(&format!("firewall: failed, so SSH stays off: {err}")),
     }
     // Wi-Fi works without /data, but then nothing about the network is kept.
     crate::network::run();
@@ -489,6 +498,14 @@ impl Platform for KernelPlatform {
 
     fn dhcp(&self) -> io::Result<String> {
         crate::network::renew_lease()
+    }
+
+    fn run_alpine(&self, line: &str) -> io::Result<Vec<u8>> {
+        crate::alpine::run_line(line)
+    }
+
+    fn receive_file(&self, path: &str, port: u16) -> io::Result<u64> {
+        crate::alpine::with_open_port(port, || crate::transfer::receive(path, port))
     }
 
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {

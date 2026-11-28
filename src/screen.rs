@@ -21,6 +21,7 @@ pub struct Status {
     pub data: String,
     pub usb: String,
     pub wifi: String,
+    pub ssh: String,
     /// The newest log lines, oldest first.
     pub log: Vec<String>,
 }
@@ -53,6 +54,7 @@ pub fn draw(canvas: &mut Canvas, width: u32, height: u32, status: &Status) {
         ("DATA", status.data.clone()),
         ("USB", status.usb.clone()),
         ("WIFI", status.wifi.clone()),
+        ("SSH", status.ssh.clone()),
     ];
     for (label, value) in rows {
         canvas.draw_text(MARGIN, y, ROW_SCALE, label, DIM);
@@ -101,6 +103,7 @@ mod tests {
             data: "mounted".into(),
             usb: "CONFIGURED".into(),
             wifi: "192.168.1.20/24".into(),
+            ssh: "running".into(),
             log: (0..200).map(|n| format!("line {n} {}", "x".repeat(100))).collect(),
         };
         draw(&mut canvas, format.width, format.height, &status);

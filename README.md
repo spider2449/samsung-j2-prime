@@ -145,7 +145,8 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 ```
 
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
-`sh LINE`, `reboot [download|recovery]`, `poweroff`.
+`sh LINE`, `wifi`, `wifi join`, `wifi forget`, `dhcp`, `alpine LINE`,
+`recv NEW_FILE PORT`, `reboot [download|recovery]`, `poweroff`.
 
 ## Status page
 
@@ -235,6 +236,62 @@ Known problems:
   mode. The same join, and joins at boot, have not failed since. The cause is not
   known; the Wi-Fi driver is the likely suspect.
 - Saving the clock to the RTC fails: `hwclock` ends with status 1.
+
+## Alpine Linux and SSH
+
+Alpine runs in a chroot on `/data/alpine`, and the Rust init stays PID 1 outside it, so
+the console and the fail-safe do not depend on Alpine. `alpine LINE` on the console runs
+a line inside it. The init starts `sshd` once it is installed with a host key, and
+restarts it within 5 seconds if it ends. Adapted from amazing-a32-os.
+
+To install, with the phone on a network this computer can reach:
+
+```powershell
+ssh-keygen -t ed25519 -f "$env:USERPROFILE.sshj2"
+scripts/install-alpine.ps1 -Archive alpine-minirootfs-VERSION-armv7.tar.gz
+```
+
+First check the archive's SHA-256 and its GPG signature from alpinelinux.org; the
+3.24.4 archive verified against Natanael Copa's key
+`0482 D840 22F5 2DF1 C4E7 CD43 293A CD09 07D9 495A`. The script unpacks it on the
+computer, sends the `.tar` with `recv`, which has no authentication, then compares
+the SHA-1 from the stock `sha1sum` before unpacking with the stock `tar`. It installs
+`openssh-server` with `apk`, allows one public key for root and turns off passwords.
+The whole install took about a minute.
+
+Read the host key over the console, which is a trusted channel, and keep it under a
+name rather than an address, because DHCP can change the address:
+
+```text
+alpine cat /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+```
+Host j2
+    HostName PHONE_ADDRESS
+    User root
+    IdentityFile ~/.ssh/j2
+    IdentitiesOnly yes
+    HostKeyAlias j2
+```
+
+with a `j2 ssh-ed25519 ...` line in `known_hosts`. Test results:
+
+- The listed key logged in with strict host key checking. Another key and a password
+  attempt were refused.
+- After `sshd` was killed, it was running again 5 seconds later and took a login at 8.
+- After a restart `sshd` started at 5.9 seconds of uptime, before Wi-Fi joined at 26.
+- `apk` installed packages over HTTPS, which needs the clock set by SNTP.
+- `reboot -f` inside Alpine restarts the phone. The SSH session does not end cleanly,
+  so a script should run `(sleep 1; reboot -f) >/dev/null 2>&1 &` instead.
+
+## Firewall
+
+The init sets the firewall with the stock `iptables` before Wi-Fi starts. Incoming traffic
+is dropped, except replies to connections from the phone, ping, DHCP replies, and SSH from
+private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). All incoming IPv6 is
+dropped. `sshd` does not start unless all rules were applied. `recv` opens its port only
+while it runs. The `state` match works.
 
 ## Fail-safe
 

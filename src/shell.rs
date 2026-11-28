@@ -23,6 +23,9 @@ const HELP: &str = "commands:
                         use double quotes around a value with spaces
   wifi forget           leave the network and erase its saved details
   dhcp                  get a new Wi-Fi address now
+  alpine LINE           run LINE with the shell of Alpine in /data/alpine
+  recv NEW_FILE PORT    save one TCP connection's data, unauthenticated;
+                        check it with sha1sum afterwards
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -41,6 +44,10 @@ pub trait Platform {
     fn wifi_join(&self, credentials: &crate::wifi::Credentials) -> io::Result<String>;
     fn wifi_forget(&self) -> io::Result<String>;
     fn dhcp(&self) -> io::Result<String>;
+    /// Runs a line with Alpine's shell and returns its output.
+    fn run_alpine(&self, line: &str) -> io::Result<Vec<u8>>;
+    /// Saves one incoming connection's data to a new file and returns its length.
+    fn receive_file(&self, path: &str, port: u16) -> io::Result<u64>;
 }
 
 /// Serves commands until input ends.
@@ -118,6 +125,22 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
             }
         }
         ("dhcp", "") => report(out, platform.dhcp()),
+        ("alpine", "") => writeln!(out, "usage: alpine LINE"),
+        ("alpine", rest) => match platform.run_alpine(rest) {
+            Ok(bytes) => {
+                out.write_all(&bytes)?;
+                if !bytes.ends_with(b"
+") && !bytes.is_empty() {
+                    writeln!(out)?;
+                }
+                Ok(())
+            }
+            Err(err) => writeln!(out, "alpine: {err}"),
+        },
+        ("recv", args) => match args.split_once(' ').map(|(path, port)| (path, port.trim().parse::<u16>())) {
+            Some((path, Ok(port))) => report(out, platform.receive_file(path, port).map(|bytes| format!("received {bytes} bytes"))),
+            _ => writeln!(out, "usage: recv NEW_FILE PORT"),
+        },
         ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
         ("reboot", target @ ("download" | "recovery")) => {
             writeln!(out, "reboot failed: {}", platform.reboot(Some(target)))
@@ -196,6 +219,12 @@ mod tests {
         fn dhcp(&self) -> io::Result<String> {
             Ok("address 192.0.2.5/24".into())
         }
+        fn run_alpine(&self, line: &str) -> io::Result<Vec<u8>> {
+            Ok(format!("alpine ran {line}").into_bytes())
+        }
+        fn receive_file(&self, path: &str, port: u16) -> io::Result<u64> {
+            Ok((path.len() + usize::from(port)) as u64)
+        }
     }
 
     fn session(input: &str, fake: &Fake) -> String {
@@ -263,6 +292,19 @@ wifi join x short
         assert!(text.contains("wifi: the passphrase must be 8 to 63"));
         assert!(!text.contains("password1
 "));
+    }
+
+    #[test]
+    fn alpine_and_recv_parse_their_arguments() {
+        let text = session("alpine apk add openssh
+recv /data/x 5202
+recv /data/x
+recv /data/x port
+", &Fake::default());
+        assert!(text.contains("alpine ran apk add openssh
+"));
+        assert!(text.contains("received 5209 bytes"));
+        assert_eq!(text.matches("usage: recv NEW_FILE PORT").count(), 2);
     }
 
     #[test]

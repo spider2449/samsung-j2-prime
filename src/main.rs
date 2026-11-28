@@ -3,6 +3,8 @@
 //! Running as PID 1 boots the system. Running as any other PID only prints a
 //! read-only device report, so the binary is safe to try under stock Android.
 
+#[cfg(target_os = "linux")]
+mod alpine;
 #[cfg(any(target_os = "linux", test))]
 // The DHCP server half is for a USB network, not ported yet.
 #[allow(dead_code)]
@@ -26,6 +28,8 @@ mod shell;
 mod sntp;
 #[cfg(any(target_os = "linux", test))]
 mod storage;
+#[cfg(any(target_os = "linux", test))]
+mod transfer;
 mod usb;
 // The scan list helpers are for a Wi-Fi picker on the screen, not ported yet.
 #[allow(dead_code)]
