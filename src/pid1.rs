@@ -10,6 +10,9 @@
 //! keys Volume Down + Home + Power reach Download mode too, so the phone stays
 //! recoverable even if this code never runs.
 
+use crate::display::Canvas;
+use crate::fb::Framebuffer;
+use crate::screen::{self, Status};
 use crate::shell::{self, Platform};
 use crate::storage;
 use crate::usb;
@@ -123,6 +126,18 @@ const PERSISTENT_LOG: &str = "/data/j2/log/init.log";
 const PERSISTENT_LOG_OLD: &str = "/data/j2/log/init.log.1";
 const PERSISTENT_LOG_LIMIT: u64 = 1024 * 1024;
 
+/// The framebuffer, `mtkfb`: 540x960 at 32 bits, three pages in a 544-pixel stride.
+const FB_SYSFS_DEV: &str = "/sys/class/graphics/fb0/dev";
+const FB_DEVICE: &str = "/dev/graphics/fb0";
+/// The backlight starts at 0 under this init, so the screen stays dark until it is set.
+const BACKLIGHT: &str = "/sys/class/leds/lcd-backlight/brightness";
+/// Out of 255. Low, because the page is text and the phone is usually on USB.
+const BACKLIGHT_LEVEL: &str = "80";
+const SCREEN_INTERVAL: Duration = Duration::from_secs(2);
+const SCREEN_LOG_LINES: usize = 40;
+const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
+const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
+
 /// Partitions made as /dev/NAME nodes, for the console and for mounting /system and
 /// /data. Only `userdata` is written to, through the filesystem mounted on /data.
 const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata"];
@@ -182,6 +197,10 @@ pub fn run() -> ! {
     if let Err(err) = thread::Builder::new().spawn(console_deadline) {
         log(&format!("console deadline thread failed: {err}"));
     }
+    // A display failure leaves the console usable.
+    if let Err(err) = thread::Builder::new().spawn(status_screen) {
+        log(&format!("screen thread failed: {err}"));
+    }
     // On its own thread, because e2fsck can take long and must not hold up the rest.
     if let Err(err) = thread::Builder::new().spawn(storage) {
         log(&format!("storage thread failed: {err}"));
@@ -228,6 +247,55 @@ fn serve_shell() -> io::Result<()> {
     let port = OpenOptions::new().read(true).write(true).open(SERIAL_DEVICE)?;
     let reader = BufReader::new(File::try_clone(&port)?);
     shell::run(reader, port, &KernelPlatform)
+}
+
+fn status_screen() {
+    if let Err(err) = run_status_screen() {
+        log(&format!("screen: stopped: {err}"));
+    }
+}
+
+fn run_status_screen() -> io::Result<()> {
+    let dev = fs::read_to_string(FB_SYSFS_DEV)?;
+    let (major, minor) = usb::parse_dev(&dev).ok_or_else(|| io::Error::other(format!("bad device number: {dev}")))?;
+    fs::create_dir_all("/dev/graphics")?;
+    make_device(FB_DEVICE, S_IFCHR | 0o600, major, minor)?;
+    let mut framebuffer = Framebuffer::open(FB_DEVICE)?;
+    if let Err(err) = framebuffer.unblank() {
+        log(&format!("screen: unblank: {err}"));
+    }
+    if let Err(err) = fs::write(BACKLIGHT, BACKLIGHT_LEVEL) {
+        log(&format!("screen: backlight: {err}"));
+    }
+    let format = framebuffer.format();
+    log(&format!("screen: {}x{}, stride {}", format.width, format.height, format.stride));
+    let mut canvas = Canvas::new(format);
+    loop {
+        screen::draw(&mut canvas, format.width, format.height, &read_status());
+        framebuffer.present(canvas.pixels())?;
+        thread::sleep(SCREEN_INTERVAL);
+    }
+}
+
+fn read_status() -> Status {
+    let read = |path: &str| fs::read_to_string(path).map(|text| text.trim().to_string());
+    let uptime = read("/proc/uptime").unwrap_or_default();
+    let uptime_seconds = uptime.split('.').next().and_then(|whole| whole.parse().ok()).unwrap_or(0);
+    let battery = match (read(BATTERY_CAPACITY), read(BATTERY_STATUS)) {
+        (Ok(capacity), Ok(state)) => format!("{capacity}% {}", state.to_lowercase()),
+        (Ok(capacity), Err(_)) => format!("{capacity}%"),
+        (Err(err), _) => err.to_string(),
+    };
+    let mounted = read("/proc/mounts").is_ok_and(|mounts| mounts.lines().any(|line| line.split(' ').nth(1) == Some(DATA_DIR)));
+    let log_text = fs::read_to_string(INIT_LOG).unwrap_or_default();
+    let lines: Vec<&str> = log_text.lines().collect();
+    Status {
+        uptime_seconds,
+        battery,
+        data: if mounted { "mounted" } else { "not mounted" }.into(),
+        usb: read(usb::STATE).unwrap_or_else(|err| err.to_string()),
+        log: lines[lines.len().saturating_sub(SCREEN_LOG_LINES)..].iter().map(|line| line.to_string()).collect(),
+    }
 }
 
 fn storage() {

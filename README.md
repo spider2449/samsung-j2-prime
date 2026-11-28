@@ -147,6 +147,22 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
 `sh LINE`, `reboot [download|recovery]`, `poweroff`.
 
+## Status page
+
+The init draws a status page on the screen every 2 seconds: uptime, battery, whether
+`/data` is mounted, the USB state, and the newest lines of its log. The framebuffer
+is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages in rows of 544
+pixels (stride 2176). The backlight is 0 under this init, so the init sets it to 80
+of 255; without that the page is drawn but the screen stays dark. The drawing code,
+`display.rs` and `fb.rs`, comes from amazing-a32-os.
+
+```powershell
+scripts/screenshot.ps1 -OutFile screen.png
+```
+
+reads the framebuffer over the console, compressed with the stock `gzip` and encoded
+with `toybox base64`, which has no link of its own.
+
 ## Fail-safe
 
 If the init panics, the USB gadget fails, or the console is not ready within 60
