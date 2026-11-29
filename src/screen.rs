@@ -25,6 +25,10 @@ pub struct Status {
     pub network: String,
     pub ssh: String,
     pub bluetooth: String,
+    /// For the panel's Bluetooth page: a label line and a values line for each
+    /// sensor, and one line for each of the strongest devices.
+    pub bluetooth_sensors: Vec<(String, String)>,
+    pub bluetooth_nearby: Vec<String>,
     /// The newest log lines, oldest first.
     pub log: Vec<String>,
 }
@@ -197,6 +201,7 @@ mod tests {
             ssh: "running".into(),
             bluetooth: "scanning, 24 heard".into(),
             log: (0..200).map(|n| format!("line {n} {}", "x".repeat(100))).collect(),
+            ..Status::default()
         };
         canvas.clear(BACKGROUND);
         let bottom = 600;

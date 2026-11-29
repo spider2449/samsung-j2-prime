@@ -225,6 +225,8 @@ const BLUETOOTH_RETRY: Duration = Duration::from_secs(30);
 const BLUETOOTH_IDLE_CHECK: Duration = Duration::from_secs(2);
 const BLUETOOTH_POLL: Duration = Duration::from_secs(1);
 const BLUETOOTH_LIST_LIMIT: usize = 20;
+// As many as the panel's Bluetooth page has rows for.
+const BLUETOOTH_PANEL_NEARBY: usize = 6;
 // The latest values of each BLE sensor, appended this often while scanning.
 const SENSOR_HISTORY: &str = "/data/j2/sensors.csv";
 const SENSOR_HISTORY_OLD: &str = "/data/j2/sensors.csv.1";
@@ -1016,6 +1018,10 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                     Err(err) => say(format!("Not joined: {err}")),
                 }
             }
+            Request::Bluetooth(on) => match KernelPlatform.bluetooth(Some(on)) {
+                Ok(report) => say(report.lines().next().unwrap_or_default().to_string()),
+                Err(err) => say(format!("Bluetooth failed: {err}")),
+            },
             Request::Forget => {
                 log("panel: forgetting the network");
                 match crate::network::forget() {
@@ -1243,8 +1249,44 @@ fn read_status() -> Status {
         network: crate::network::saved_network_name().unwrap_or_else(|| "none saved".to_string()),
         ssh: if crate::alpine::ssh_running() { "running" } else { "off" }.into(),
         bluetooth: bluetooth_summary(),
+        bluetooth_sensors: panel_sensor_lines(),
+        bluetooth_nearby: bluetooth_state()
+            .devices
+            .list()
+            .iter()
+            .take(BLUETOOTH_PANEL_NEARBY)
+            .map(|device| format!("{}  {} dBm", bluetooth::address_text(&device.address), device.rssi))
+            .collect(),
         log: lines[lines.len().saturating_sub(SCREEN_LOG_LINES)..].iter().map(|line| line.to_string()).collect(),
     }
+}
+
+/// For each sensor, a label line with the name or address, the battery and the age,
+/// and a values line with the temperature and humidity. Short enough for the panel.
+fn panel_sensor_lines() -> Vec<(String, String)> {
+    let state = bluetooth_state();
+    let now = since_start();
+    state
+        .devices
+        .sensors()
+        .into_iter()
+        .filter_map(|device| {
+            let (reading, updated) = device.sensor.as_ref()?;
+            let mut label = device.name.clone().unwrap_or_else(|| bluetooth::address_text(&device.address));
+            if let Some(battery) = reading.battery_percent {
+                label.push_str(&format!("  BAT {battery}%"));
+            }
+            label.push_str(&format!("  {} s", now.saturating_sub(*updated).as_secs()));
+            let mut values = Vec::new();
+            if let Some(value) = reading.temperature_centi {
+                values.push(format!("{} C", sensors::centi_text(value.into())));
+            }
+            if let Some(value) = reading.humidity_centi {
+                values.push(format!("{}%", sensors::centi_text(value.into())));
+            }
+            Some((label, values.join("  ")))
+        })
+        .collect()
 }
 
 fn storage_and_network() {

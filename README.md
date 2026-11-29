@@ -156,12 +156,16 @@ The screen is a touch panel drawn by the init, adapted from amazing-a32-os
 (`src/ui.rs`) and laid out for 540x960. The home page is the status page: uptime,
 battery, whether `/data` is mounted, the USB state, the address, the saved network's
 name, SSH, and the newest lines of the init's log, read every 2 seconds. Below them,
-WI-FI and POWER open the other pages:
+WI-FI, BT and POWER open the other pages:
 
 - WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
   Choosing one opens a keyboard for its passphrase, which shows only its last
   character unless SHOW is pressed. JOIN joins and saves the network, as
   `wifi join` does. FORGET does what `wifi forget` does.
+- BT (BLUETOOTH is too wide for a third of the row) shows the BLE scan's state, up to 4
+  sensors with their values, battery and age, and the 6 strongest devices. ON and OFF
+  do what `bluetooth on` and `bluetooth off` do, keeping the choice. From
+  amazing-a32-os at d617ab7.
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
 
 Restarting, powering off and forgetting each ask first, with the confirming button
@@ -193,6 +197,12 @@ CANCEL, BACK and POWER led to RESTART?; YES, RESTART restarted the phone, which 
 uptime, and a tap on the WI-FI button turned it on without starting a scan. The user
 then tried the same pages by hand, and the timeout and waking, and all worked. Not
 tested: joining from the panel, forgetting, and power off from the panel.
+
+The Bluetooth page was tested the same way on 2026-11-29 from the flashed image: BT
+opened it showing `off` and `None heard.`; ON logged `bluetooth: turned on` and
+`scanning`, and within 2 minutes the page showed the MiBeacon sensor as `21.70 C
+60.70%` with 6 strongest devices; OFF logged `scan stopped` and removed
+`/data/j2/bluetooth`; BACK returned to the home page with the three buttons.
 
 The framebuffer is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages
 in rows of 544 pixels (stride 2176). The backlight is 0 under this init, so the init
