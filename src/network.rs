@@ -347,6 +347,16 @@ fn load_saved_network() -> Option<wifi::Credentials> {
     credentials
 }
 
+/// The saved network's name, for the panel. Never the passphrase, and nothing is
+/// logged, because the panel asks every few seconds.
+pub fn saved_network_name() -> Option<String> {
+    if !DATA_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let credentials = wifi::Credentials::from_saved(&fs::read_to_string(SAVED_NETWORK).ok()?)?;
+    Some(wifi::display_ssid(&credentials.ssid_bytes()))
+}
+
 /// Rejoins the saved network, renews the lease and keeps the clock set.
 /// `wpa_supplicant` itself reconnects after a lost connection.
 fn keep_working() -> ! {
@@ -593,6 +603,18 @@ pub fn join(credentials: &wifi::Credentials) -> io::Result<String> {
         "not saved: /data is not mounted".to_string()
     };
     Ok(format!("{text}\n{saved}"))
+}
+
+/// Scans for the WPA2 personal networks that `join` can use, strongest first.
+pub fn scan() -> io::Result<Vec<wifi::Network>> {
+    let state = fs::read_to_string(STATE_FILE)?;
+    if state.trim() != READY {
+        return Err(io::Error::other(format!("Wi-Fi is not ready: {}", state.trim())));
+    }
+    // Refused with FAIL-BUSY while a scan runs, whose results are just as good.
+    let _ = wpa_cli(&["scan"]);
+    thread::sleep(SCAN_DELAY);
+    Ok(wifi::parse_scan_results(&wpa_cli(&["scan_results"])?))
 }
 
 /// Leaves the network and erases its saved details.

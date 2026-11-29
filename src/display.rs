@@ -365,6 +365,11 @@ pub mod tests {
         }
     }
 
+    /// This phone's `mtkfb`: 540x960 in rows of 544 pixels.
+    pub fn j2_format() -> Format {
+        Format { width: 540, height: 960, stride: 2176, ..rgba8888() }
+    }
+
     fn pixel(canvas: &Canvas, x: u32, y: u32) -> [u8; 4] {
         let at = (y * canvas.format.stride + x * 4) as usize;
         canvas.pixels()[at..at + 4].try_into().unwrap()

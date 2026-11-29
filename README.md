@@ -146,30 +146,62 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
 `sh LINE`, `wifi`, `wifi join`, `wifi forget`, `dhcp`, `alpine LINE`,
-`recv NEW_FILE PORT`, `screen on|off`, `reboot [download|recovery]`, `poweroff`.
+`recv NEW_FILE PORT`, `screen on|off`, `ui tap X Y`, `reboot [download|recovery]`,
+`poweroff`.
 
-## Status page
+## Touch panel
 
-The init draws a status page on the screen every 2 seconds: uptime, battery, whether
-`/data` is mounted, the USB state, and the newest lines of its log. The framebuffer
-is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages in rows of 544
-pixels (stride 2176). The backlight is 0 under this init, so the init sets it to 80
-of 255; without that the page is drawn but the screen stays dark. The drawing code,
-`display.rs` and `fb.rs`, comes from amazing-a32-os.
+The screen is a touch panel drawn by the init, adapted from amazing-a32-os
+(`src/ui.rs`) and laid out for 540x960. The home page is the status page: uptime,
+battery, whether `/data` is mounted, the USB state, the address, the saved network's
+name, SSH, and the newest lines of the init's log, read every 2 seconds. Below them,
+WI-FI and POWER open the other pages:
+
+- WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
+  Choosing one opens a keyboard for its passphrase, which shows only its last
+  character unless SHOW is pressed. JOIN joins and saves the network, as
+  `wifi join` does. FORGET does what `wifi forget` does.
+- POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
+
+Restarting, powering off and forgetting each ask first, with the confirming button
+placed apart from the first one, so that a double tap cannot confirm by accident. A
+button acts when the finger lifts over it, and only if the finger came down on it. Only
+the first finger counts. Scans, joins and the rest run on their own thread, so the
+panel keeps responding, and their results show as a message on the page.
+
+The screen turns off 60 seconds after the last touch, and drops anything typed. A
+touch or the power key turns it on, and the touch that wakes it presses nothing. While
+a finger moves, the page is redrawn at most 25 times a second. Charger mode keeps its
+own page and does not read the touch screen.
+
+`ui tap X Y` on the console acts like a finger at a position, and
 
 ```powershell
 scripts/screenshot.ps1 -OutFile screen.png
 ```
 
-reads the framebuffer over the console, compressed with the stock `gzip` and encoded
-with `toybox base64`, which has no link of its own.
+saves the screen, read over the console, compressed with the stock `gzip` and encoded
+with `toybox base64`, which has no link of its own. The Wi-Fi pages show the names of
+nearby networks, and the keyboard can show a passphrase, so delete such a screenshot
+after use.
+
+Tested on 2026-11-29 with `ui tap` and screenshots: the home page; WI-FI listed 8 of
+11 networks found; a network opened the keyboard, and two letters showed as `*y`;
+CANCEL, BACK and POWER led to RESTART?; YES, RESTART restarted the phone, which logged
+`panel: restarting` and was back with Wi-Fi 25 s later. The screen was off at 77 s of
+uptime, and a tap on the WI-FI button turned it on without starting a scan. The user
+then tried the same pages by hand, and the timeout and waking, and all worked. Not
+tested: joining from the panel, forgetting, and power off from the panel.
+
+The framebuffer is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages
+in rows of 544 pixels (stride 2176). The backlight is 0 under this init, so the init
+sets it to 80 of 255; without that the page is drawn but the screen stays dark. The
+drawing code, `display.rs` and `fb.rs`, comes from amazing-a32-os.
 
 ## Touch screen
 
-The status page draws an orange cross under each finger, and its `TOUCH` row lists
-their positions, or `none`. The device is Samsung's `sec_touchscreen` on I2C bus 3,
-`event4` at boot, which the init opens as `/dev/touch`. The stock `getevent -lp`
-reports:
+The device is Samsung's `sec_touchscreen` on I2C bus 3, `event4` at boot, which the
+init opens as `/dev/touch`. The stock `getevent -lp` reports:
 
 | Axis | Range |
 |---|---|
@@ -183,22 +215,18 @@ A with `BTN_TOUCH`, this one reports multi-touch protocol B: one slot per finger
 tracking ID of -1 when a finger lifts, only the values that changed, and no
 `BTN_TOUCH`. A captured drag reported about 93 times a second. After `SYN_DROPPED`
 the init counts every finger as lifted, because it does not ask the kernel for each
-slot's state, so a finger that stayed down shows again only when it is put back.
+slot's state, so a finger that stayed down counts again only when it is put back.
 
-A moving finger redraws the page at most 25 times a second. The status values are
-still read every 2 seconds. A touch does not turn the screen on: nothing turns it off
-again yet, so a touch in a pocket would leave it lit.
-
-Tested by hand on 2026-11-29: the corners read close to `0,0` and `539,959`, the
-cross followed a dragged finger without visible lag, and two fingers showed two
-crosses. The init found the device at 0.88 s of uptime. The CPU cost of a long drag
-has not been measured.
+Before the panel, a test page drew a cross under each finger (423f296). Tested by hand
+on 2026-11-29: the corners read close to `0,0` and `539,959`, the cross followed a
+dragged finger without visible lag, and two fingers showed two crosses. The CPU cost
+of a long drag has not been measured.
 
 ## Power key
 
 The key is on the keypad input device `mtk-kpd`, which also reports Home and both
 volume keys. A short press turns the backlight off or on, and `screen on|off` on the
-console does the same. The page is not drawn while the backlight is off, and is
+console does the same. The panel is not drawn while the backlight is off, and is
 redrawn at once when it turns on. The panel itself stays powered, as on the A32.
 Holding the key for 3 seconds powers the phone off. Tested by hand on 2026-11-29:
 two short presses turned the screen off and on, and a long press powered off.

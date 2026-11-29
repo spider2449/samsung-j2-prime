@@ -27,6 +27,7 @@ const HELP: &str = "commands:
   recv NEW_FILE PORT    save one TCP connection's data, unauthenticated;
                         check it with sha1sum afterwards
   screen on|off         turn the backlight on or off, as the power key does
+  ui tap X Y            act as if the screen were touched at X Y
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -41,6 +42,8 @@ pub trait Platform {
     fn init_log(&self) -> io::Result<String>;
     /// Turns the backlight on or off.
     fn set_screen(&self, on: bool);
+    /// Acts as if a finger touched the screen at a position and lifted.
+    fn tap(&self, x: i32, y: i32);
     /// Runs a line with the stock shell and returns its output.
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>>;
     fn wifi_status(&self) -> io::Result<String>;
@@ -156,6 +159,16 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
             platform.set_screen(false);
             Ok(())
         }
+        ("ui", rest) => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["tap", x, y] => match (x.parse(), y.parse()) {
+                (Ok(x), Ok(y)) => {
+                    platform.tap(x, y);
+                    Ok(())
+                }
+                _ => writeln!(out, "usage: ui tap X Y"),
+            },
+            _ => writeln!(out, "usage: ui tap X Y"),
+        },
         ("poweroff", _) => writeln!(out, "poweroff failed: {}", platform.power_off()),
         _ => writeln!(out, "unknown command: {line} (try help)"),
     }
@@ -200,6 +213,7 @@ mod tests {
     struct Fake {
         reboots: RefCell<Vec<Option<String>>>,
         screens: RefCell<Vec<bool>>,
+        taps: RefCell<Vec<(i32, i32)>>,
     }
 
     impl Platform for Fake {
@@ -215,6 +229,9 @@ mod tests {
         }
         fn init_log(&self) -> io::Result<String> {
             Ok("[0.5] started\n".into())
+        }
+        fn tap(&self, x: i32, y: i32) {
+            self.taps.borrow_mut().push((x, y));
         }
         fn set_screen(&self, on: bool) {
             self.screens.borrow_mut().push(on);
@@ -278,6 +295,14 @@ mod tests {
         let text = session("screen off\nscreen on\nscreen dim\n", &fake);
         assert_eq!(*fake.screens.borrow(), vec![false, true]);
         assert!(text.contains("unknown command: screen dim"));
+    }
+
+    #[test]
+    fn tap_needs_a_position() {
+        let fake = Fake::default();
+        let text = session("ui tap 10 20\nui tap 10\nui tap x 20\nui\n", &fake);
+        assert_eq!(*fake.taps.borrow(), vec![(10, 20)]);
+        assert_eq!(text.matches("usage: ui tap X Y").count(), 3);
     }
 
     #[test]

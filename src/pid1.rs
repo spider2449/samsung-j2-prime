@@ -18,6 +18,8 @@ use crate::display::Canvas;
 use crate::fb::Framebuffer;
 use crate::input::{self, Action, PowerKey, Touch, EVENT_LEN};
 use crate::screen::{self, Status};
+use crate::ui::{Request, Ui};
+use std::collections::VecDeque;
 use crate::shell::{self, Platform};
 use crate::storage;
 use crate::usb;
@@ -189,6 +191,9 @@ const TOUCH_SEARCH: Duration = Duration::from_secs(10);
 /// The touch screen reports about 93 times a second. Redrawing that often would
 /// only load the CPU, so a moving finger redraws at most this often.
 const TOUCH_FRAME: Duration = Duration::from_millis(40);
+/// The screen turns off this long after the last touch, as on the A32, so that the
+/// backlight does not stay on for a whole session.
+const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
 const SCREEN_LOG_LINES: usize = 40;
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
@@ -226,8 +231,25 @@ static SCREEN_ON: AtomicBool = AtomicBool::new(true);
 static SCREEN_ON_AT: AtomicU64 = AtomicU64::new(0);
 /// The thread that draws the page, woken when the screen turns on.
 static SCREEN_THREAD: OnceLock<thread::Thread> = OnceLock::new();
-/// Where each finger touches the screen now, for the status page.
-static TOUCHES: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+/// What the panel reacts to, taken by the screen thread, which is unparked for each.
+static PANEL_INPUT: Mutex<VecDeque<PanelInput>> = Mutex::new(VecDeque::new());
+/// Slow work for the panel, set once its worker runs.
+static PANEL_REQUESTS: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+
+enum PanelInput {
+    /// The first finger's position, or `None` once no finger touches the screen.
+    Touch(Option<(i32, i32)>),
+    Networks(Vec<crate::wifi::Network>),
+    Message(String),
+}
+
+/// Hands input to the panel and wakes it.
+fn send_to_panel(input: PanelInput) {
+    PANEL_INPUT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push_back(input);
+    if let Some(screen) = SCREEN_THREAD.get() {
+        screen.unpark();
+    }
+}
 
 /// Boots userspace. Never returns.
 pub fn run() -> ! {
@@ -516,9 +538,23 @@ fn run_status_screen() -> io::Result<()> {
     log(&format!("screen: {}x{}, stride {}", format.width, format.height, format.stride));
     let mut canvas = Canvas::new(format);
     let _ = SCREEN_THREAD.set(thread::current());
+    if !CHARGING_ONLY.load(Ordering::Acquire) {
+        let (requests, pending) = mpsc::channel();
+        match thread::Builder::new().spawn(move || panel_requests(pending)) {
+            Ok(_) => {
+                let _ = PANEL_REQUESTS.set(requests);
+            }
+            Err(err) => log(&format!("panel thread failed: {err}")),
+        }
+    }
     let mut frame = 0u32;
+    let mut panel = Ui::default();
     // Read every interval, not on each redraw for a touch, because it reads the log.
     let mut status: Option<(Instant, Status)> = None;
+    let mut last_use = Instant::now();
+    let mut was_on = SCREEN_ON.load(Ordering::Acquire);
+    // A touch that wakes the screen must not also press a button under the finger.
+    let mut waking = false;
     loop {
         heartbeat(Service::Screen);
         if FAULT == Some("stall") {
@@ -526,9 +562,55 @@ fn run_status_screen() -> io::Result<()> {
             park();
         }
         let charging_only = CHARGING_ONLY.load(Ordering::Acquire);
-        let lit_for = since_start().saturating_sub(Duration::from_millis(SCREEN_ON_AT.load(Ordering::Acquire)));
-        if charging_only && SCREEN_ON.load(Ordering::Acquire) && lit_for > CHARGER_SCREEN_TIME {
-            set_screen(false);
+        if charging_only {
+            let lit_for = since_start().saturating_sub(Duration::from_millis(SCREEN_ON_AT.load(Ordering::Acquire)));
+            if SCREEN_ON.load(Ordering::Acquire) && lit_for > CHARGER_SCREEN_TIME {
+                set_screen(false);
+            }
+        } else {
+            let inputs: Vec<PanelInput> = PANEL_INPUT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain(..).collect();
+            for input in inputs {
+                match input {
+                    PanelInput::Touch(position) => {
+                        last_use = Instant::now();
+                        if !SCREEN_ON.load(Ordering::Acquire) {
+                            set_screen(true);
+                            was_on = true;
+                            waking = true;
+                        }
+                        if waking {
+                            waking = position.is_some();
+                            continue;
+                        }
+                        if let Some(request) = panel.touch(position) {
+                            match PANEL_REQUESTS.get() {
+                                Some(requests) => {
+                                    let _ = requests.send(request);
+                                }
+                                None => panel.set_message("Not available".to_string()),
+                            }
+                        }
+                    }
+                    PanelInput::Networks(networks) => panel.set_networks(networks),
+                    PanelInput::Message(message) => {
+                        last_use = Instant::now();
+                        panel.set_message(message);
+                    }
+                }
+            }
+            let on = SCREEN_ON.load(Ordering::Acquire);
+            if on && !was_on {
+                // Turned on by the power key or the console.
+                last_use = Instant::now();
+            }
+            if on && last_use.elapsed() >= SCREEN_TIMEOUT {
+                set_screen(false);
+            }
+            if !SCREEN_ON.load(Ordering::Acquire) && was_on {
+                // Nothing typed stays on the panel.
+                panel.reset();
+            }
+            was_on = SCREEN_ON.load(Ordering::Acquire);
         }
         // Nothing is drawn while the backlight is off. Turning it on wakes this
         // thread, so the page is fresh at once.
@@ -540,9 +622,8 @@ fn run_status_screen() -> io::Result<()> {
                 if status.as_ref().is_none_or(|(read_at, _)| read_at.elapsed() >= SCREEN_INTERVAL) {
                     status = Some((Instant::now(), read_status()));
                 }
-                let touches = TOUCHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
                 if let Some((_, status)) = &status {
-                    screen::draw(&mut canvas, format.width, format.height, status, &touches);
+                    panel.render(&mut canvas, status);
                 }
             }
             framebuffer.present(canvas.pixels())?;
@@ -550,15 +631,58 @@ fn run_status_screen() -> io::Result<()> {
         if charging_only {
             thread::park_timeout(CHARGER_FRAME);
         } else {
-            // A touch during this pause wakes the next park at once, so the last
-            // position is always drawn.
+            // Input during this pause wakes the next park at once, so none is left
+            // waiting, and a moving finger redraws at most once per pause.
             thread::sleep(TOUCH_FRAME);
             let next = match &status {
-                Some((read_at, _)) if SCREEN_ON.load(Ordering::Acquire) => SCREEN_INTERVAL.saturating_sub(read_at.elapsed()),
+                Some((read_at, _)) if SCREEN_ON.load(Ordering::Acquire) => SCREEN_INTERVAL
+                    .saturating_sub(read_at.elapsed())
+                    .min(SCREEN_TIMEOUT.saturating_sub(last_use.elapsed())),
                 // Off, or nothing read yet: turning the screen on wakes this thread.
                 _ => SCREEN_INTERVAL,
             };
             thread::park_timeout(next);
+        }
+    }
+}
+
+/// Does the panel's slow work, one request at a time, so the screen keeps responding.
+fn panel_requests(requests: mpsc::Receiver<Request>) {
+    let say = |text: String| send_to_panel(PanelInput::Message(text));
+    for request in requests {
+        match request {
+            Request::Restart => {
+                log("panel: restarting");
+                let err = KernelPlatform.reboot(None);
+                say(format!("Restart failed: {err}"));
+            }
+            Request::PowerOff => {
+                log("panel: powering off");
+                let err = KernelPlatform.power_off();
+                say(format!("Power off failed: {err}"));
+            }
+            Request::Scan => match crate::network::scan() {
+                Ok(networks) => {
+                    say(format!("{} networks found", networks.len()));
+                    send_to_panel(PanelInput::Networks(networks));
+                }
+                Err(err) => say(format!("Scan failed: {err}")),
+            },
+            // The passphrase goes no further than `network::join`, which does not log it.
+            Request::Join(credentials) => {
+                log("panel: joining a network");
+                match crate::network::join(&credentials) {
+                    Ok(_) => say(format!("Joined: {}", crate::network::address().unwrap_or_default())),
+                    Err(err) => say(format!("Not joined: {err}")),
+                }
+            }
+            Request::Forget => {
+                log("panel: forgetting the network");
+                match crate::network::forget() {
+                    Ok(_) => say("Network forgotten".to_string()),
+                    Err(err) => say(format!("Forget failed: {err}")),
+                }
+            }
         }
     }
 }
@@ -682,13 +806,13 @@ fn run_power_key() -> io::Result<()> {
     }
 }
 
-/// Reads the touch screen for the status page. A touch does not turn the screen
-/// on, because nothing turns it off again and a touch in a pocket would leave it lit.
+/// Sends touches to the panel. A failure leaves the rest running.
 fn touch_service() {
     if let Err(err) = run_touch() {
         log(&format!("touch: stopped: {err}"));
     }
-    *TOUCHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Vec::new();
+    // A finger that was down must not stay pressed.
+    send_to_panel(PanelInput::Touch(None));
 }
 
 fn run_touch() -> io::Result<()> {
@@ -705,6 +829,7 @@ fn run_touch() -> io::Result<()> {
     log(&format!("touch: ready after {} ms", started.elapsed().as_millis()));
 
     let mut touch = Touch::default();
+    let mut last = None;
     // The kernel returns whole events, as many as fit.
     let mut buffer = [0u8; EVENT_LEN * 64];
     loop {
@@ -712,17 +837,13 @@ fn run_touch() -> io::Result<()> {
         if length == 0 || length % EVENT_LEN != 0 {
             return Err(io::Error::other(format!("read {length} bytes, not whole events")));
         }
-        let mut latest = None;
         for raw in buffer[..length].as_chunks::<EVENT_LEN>().0 {
+            // Each report is passed on, so that a tap shorter than a read is not lost.
             if let Some(fingers) = touch.event(raw) {
-                latest = Some(fingers);
-            }
-        }
-        if let Some(fingers) = latest {
-            *TOUCHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = fingers;
-            if SCREEN_ON.load(Ordering::Acquire) {
-                if let Some(screen) = SCREEN_THREAD.get() {
-                    screen.unpark();
+                let first = fingers.first().copied();
+                if first != last {
+                    last = first;
+                    send_to_panel(PanelInput::Touch(first));
                 }
             }
         }
@@ -779,6 +900,7 @@ fn read_status() -> Status {
             Some(address) => address,
             None => state,
         }),
+        network: crate::network::saved_network_name().unwrap_or_else(|| "none saved".to_string()),
         ssh: if crate::alpine::ssh_running() { "running" } else { "off" }.into(),
         log: lines[lines.len().saturating_sub(SCREEN_LOG_LINES)..].iter().map(|line| line.to_string()).collect(),
     }
@@ -948,6 +1070,11 @@ impl Platform for KernelPlatform {
 
     fn set_screen(&self, on: bool) {
         set_screen(on);
+    }
+
+    fn tap(&self, x: i32, y: i32) {
+        send_to_panel(PanelInput::Touch(Some((x, y))));
+        send_to_panel(PanelInput::Touch(None));
     }
 
     fn wifi_status(&self) -> io::Result<String> {
