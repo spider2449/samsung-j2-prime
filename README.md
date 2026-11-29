@@ -627,6 +627,51 @@ handlers read those registers and never write them back, so a read from user spa
 may clear one and lose an interrupt. `/proc/driver/isp_reg` and `camio_reg` print
 nothing: their handlers are stubs.
 
+The session on 2026-11-29 went differently from the plan in two ways. Android
+stayed on its boot animation with the init's ext4 `/data` (USB came up as MTP and
+modem, no adb, no restarts, for over 10 minutes), so `/data` was wiped from stock
+recovery. After the wipe Android encrypted `/data` (`dm-0`), so the preseeded adb
+key and helper were gone: USB debugging was turned on by hand, the Magisk app
+installed with adb (it restarted the phone once), and its `su` used from adb. Alpine
+was unpacked from the backup into Android's `/data` for the capture tools.
+
+Captured, in `phone-tools/backup/android-capture`:
+
+| Stage | What |
+|---|---|
+| `base` | Properties, processes, `/dev` with labels, open device files, mixer, logs, dumpsys |
+| `cam-rear`, `cam-front` | ISP, sensor interface, MIPI and GPIO registers twice during preview. Rear: TG grab 3272x2456 (IMX219 full size); front: S5K5E3YX |
+| `cam-trace` | strace of `mediaserver` while both cameras and the torch ran |
+| `torch-on` | Torch LED `S2MU005_TORCH_LED` 1 of 15, switched by `kd_camera_flashlight` ioctls |
+| `audio-*` | Mixer and PCM state for speaker, microphone, headset ringtone, headset media and headset microphone |
+| `fm-on`, `fm-trace2` | FM playing in the headset; `system_server` drives `/dev/fm` (ioctl type 0xF5) |
+| `gps-on`, `gps-trace` | `mnld` using `/dev/stpgps`, `/data/nvram/APCFG/APRDEB/GPS` and `/data/misc/gps`; NMEA came out, no fix indoors |
+| `sd-card` | vold mounting the card as vfat |
+| `drivers` | Stock HALs, `/system/vendor`, `/system/etc`, the related libraries and daemons (811 files), `/data/nvram`, `/data/misc/gps`, `/nvdata`, kallsyms with addresses |
+
+Audio routes from the mixer, compared with the idle state:
+
+| Use | PCM | Controls |
+|---|---|---|
+| Speaker | 8 (`I2S0DL1_PLayback`) | `Speaker_Amp_Switch` On, `Audio_Speaker_PGA_gain` 14 dB |
+| Headset, media | 8 | `Audio_Amp_L_Switch`, `Audio_Amp_R_Switch` On |
+| Headset and speaker (ringtone) | 8 | `Headset_Speaker_Amp_Switch` On, speaker gain 10 dB |
+| Microphone | 1 capture, 48 kHz, 2 channels, S32_LE | `Audio_Preamp1_Switch` IN_ADC1, `Audio_ADC_1_Switch` On, PGA 18 dB |
+| Headset microphone | 1 capture | `Audio_Preamp1_Switch` IN_ADC2, `Audio_ADC_2_Switch` On, `Audio_MicSource1_Setting` ADC2, PGA 24 dB |
+
+The first camera dumps came after the preview had stopped (the screen timed out),
+and held reset values such as a TG grab range of `7fff0000`. So `capture.sh cam` now
+reads the registers first, and the session used `svc power stayon usb`.
+
+The SD card, a SanDisk 32 GB SDHC, failed once at boot with `mmc1: error -110 whilst
+initialising SD card` (a timeout on CMD51) and worked after being reseated: SDR104 at
+200 MHz, `mmcblk1p1` vfat.
+
+Back on the init, `userdata` was not ext4, so it was formatted again with `mke2fs`,
+and the backup, copied to the SD card with Magisk's static busybox while Android ran,
+was unpacked from the card (`mknod /dev/mmcblk1p1 b 179 129`, mounted read-only). After
+a restart, `/data` mounted, Wi-Fi joined in 18 s and SSH worked.
+
 `/data` was backed up first to `phone-tools/backup/data-2026-11-29/data.tar.gz`
 (31 MB, checked by MD5 against a second read on the phone), in case Android asks for
 a reset.
