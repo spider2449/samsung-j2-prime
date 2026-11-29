@@ -445,7 +445,7 @@ fn bluetooth_report() -> String {
             device.rssi,
             now.saturating_sub(device.last_seen).as_secs(),
             if device.random { "random " } else { "" },
-            device.name.as_deref().unwrap_or(""),
+            device.label().unwrap_or(""),
         ));
     }
     let sensors = state.devices.sensors();
@@ -1255,7 +1255,10 @@ fn read_status() -> Status {
             .list()
             .iter()
             .take(BLUETOOTH_PANEL_NEARBY)
-            .map(|device| format!("{}  {} dBm", bluetooth::address_text(&device.address), device.rssi))
+            .map(|device| match device.label() {
+                Some(label) => format!("{:>4}  {label}", device.rssi),
+                None => format!("{:>4}  {}", device.rssi, bluetooth::address_text(&device.address)),
+            })
             .collect(),
         log: lines[lines.len().saturating_sub(SCREEN_LOG_LINES)..].iter().map(|line| line.to_string()).collect(),
     }
@@ -1272,7 +1275,12 @@ fn panel_sensor_lines() -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|device| {
             let (reading, updated) = device.sensor.as_ref()?;
-            let mut label = device.name.clone().unwrap_or_else(|| bluetooth::address_text(&device.address));
+            let address = bluetooth::address_text(&device.address);
+            // The end of the address too, because two sensors of one model share a name.
+            let mut label = match &device.name {
+                Some(name) => format!("{name} {}", &address[9..]),
+                None => address,
+            };
             if let Some(battery) = reading.battery_percent {
                 label.push_str(&format!("  BAT {battery}%"));
             }

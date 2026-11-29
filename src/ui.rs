@@ -336,8 +336,9 @@ impl Ui {
         match self.page {
             Page::Home => vec![
                 Button::new(split(BOTTOM_ROW, 3, 0), "WI-FI", Press::OpenNetworks),
-                // "BLUETOOTH" is wider than a third of the row at this size.
-                Button::new(split(BOTTOM_ROW, 3, 1), "BT", Press::OpenBluetooth),
+                // Smaller, because nine letters at the normal size are wider than a third of
+                // the screen.
+                Button { scale: TEXT_SMALL, ..Button::new(split(BOTTOM_ROW, 3, 1), "BLUETOOTH", Press::OpenBluetooth) },
                 Button::new(split(BOTTOM_ROW, 3, 2), "POWER", Press::OpenPower),
             ],
             Page::Power => vec![

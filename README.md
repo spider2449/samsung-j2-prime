@@ -156,14 +156,15 @@ The screen is a touch panel drawn by the init, adapted from amazing-a32-os
 (`src/ui.rs`) and laid out for 540x960. The home page is the status page: uptime,
 battery, whether `/data` is mounted, the USB state, the address, the saved network's
 name, SSH, and the newest lines of the init's log, read every 2 seconds. Below them,
-WI-FI, BT and POWER open the other pages:
+WI-FI, BLUETOOTH and POWER open the other pages:
 
 - WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
   Choosing one opens a keyboard for its passphrase, which shows only its last
   character unless SHOW is pressed. JOIN joins and saves the network, as
   `wifi join` does. FORGET does what `wifi forget` does.
-- BT (BLUETOOTH is too wide for a third of the row) shows the BLE scan's state, up to 4
-  sensors with their values, battery and age, and the 6 strongest devices. ON and OFF
+- BLUETOOTH, in smaller letters because the word is too wide for a third of the row
+  at the normal size, shows the BLE scan's state, up to 4 sensors with their name,
+  values, battery and age, and the 6 strongest devices by name or kind. ON and OFF
   do what `bluetooth on` and `bluetooth off` do, keeping the choice. From
   amazing-a32-os at d617ab7.
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
@@ -202,7 +203,10 @@ The Bluetooth page was tested the same way on 2026-11-29 from the flashed image:
 opened it showing `off` and `None heard.`; ON logged `bluetooth: turned on` and
 `scanning`, and within 2 minutes the page showed the MiBeacon sensor as `21.70 C
 60.70%` with 6 strongest devices; OFF logged `scan stopped` and removed
-`/data/j2/bluetooth`; BACK returned to the home page with the three buttons.
+`/data/j2/bluetooth`; BACK returned to the home page with the three buttons. With names
+(30b6677), the page showed the sensor as `MJ_HT_V1 36:74:93  BAT 53%`, the end of the
+address kept because two sensors of one model share a name, and the strongest list as
+the signal and a name or kind, such as `-67  LYWSD03MMC` and `-78  Apple Find My`.
 
 The framebuffer is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages
 in rows of 544 pixels (stride 2176). The backlight is 0 under this init, so the init
@@ -495,11 +499,22 @@ scripts/bt-test.sh
 
 ### BLE scan
 
-The init can run a passive BLE scan itself (`src/bluetooth.rs`, ported from
-amazing-a32-os at 8d58c61). It only listens: it sends nothing over the air. It keeps a
-list of the devices heard in the last 10 minutes, at most 256, with address, signal
-strength and the name a device advertises, if any. Most devices nearby use changing
-random addresses and send no name.
+The init can run a BLE scan itself (`src/bluetooth.rs`, ported from amazing-a32-os at
+8d58c61, and made active at 30b6677). The scan is active, as a phone's is: it asks each
+advertiser for its scan response, which is where most devices put their name. It never
+advertises or connects. It keeps a list of the devices heard in the last 10 minutes,
+at most 256, with address, signal strength, the name a device sends, if any, and what
+kind of device it is. The kind comes from `src/identify.rs`, which reads the
+manufacturer ID, Apple's message type, the services named and the declared appearance,
+and only knows common values, such as `Apple Find My`, `Samsung` or `Google`. Anything
+else stays unknown rather than guessed. Lists show the name, else the kind, else the
+address.
+
+Tested on 2026-11-29 from the flashed image, about a minute after `bluetooth on`: 31
+devices heard. Of the 20 strongest, 5 sent a name (`LYWSD03MMC`, `MJ_HT_V1`, `32" Smart
+Monitor M7` and two others), 15 had only a kind, mostly Apple devices, and none had
+neither. The earlier passive scan had heard no names at all. Whether the active scan
+costs Wi-Fi more than the passive one was not measured.
 
 | Command | What it does |
 |---|---|
