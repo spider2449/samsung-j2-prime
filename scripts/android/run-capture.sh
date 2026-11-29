@@ -11,7 +11,7 @@ adb=phone-tools/platform-tools/adb.exe
 export MSYS_NO_PATHCONV=1
 dest=phone-tools/backup/android-capture
 
-"$adb" push scripts/android/capture.sh scripts/android/cam_dump.py /data/local/tmp/ >/dev/null
+"$adb" push scripts/android/capture.sh scripts/android/cam_dump.py scripts/android/mclk_sample.py /data/local/tmp/ >/dev/null
 "$adb" shell su -c "sh /data/local/tmp/capture.sh $*"
 mkdir -p "$dest"
 "$adb" pull /data/local/tmp/j2cap/. "$dest/" >/dev/null

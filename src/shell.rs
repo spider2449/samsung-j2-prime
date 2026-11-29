@@ -29,6 +29,17 @@ const HELP: &str = "commands:
   recv NEW_FILE PORT    save one TCP connection's data, unauthenticated;
                         check it with sha1sum afterwards
   screen on|off         turn the backlight on or off, as the power key does
+  camera rear|front NEW_FILE
+                        take a photo and save it as a JPEG
+  camera probe rear|front [PIN]
+                        list the kernel's sensor drivers for that socket;
+                        PIN is held low and raised just after MCLK starts
+  camera peek ADDRESS [COUNT]
+                        read camera hardware registers, address in hex
+  camera poke ADDRESS VALUE
+                        write one camera hardware register, both in hex
+  camera mclk rear|front
+                        turn that MCLK on briefly and check its pad
   ui tap X Y            act as if the screen were touched at X Y
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
@@ -58,6 +69,16 @@ pub trait Platform {
     fn run_alpine(&self, line: &str) -> io::Result<Vec<u8>>;
     /// Saves one incoming connection's data to a new file and returns its length.
     fn receive_file(&self, path: &str, port: u16) -> io::Result<u64>;
+    /// Takes a photo with the rear or front camera, saves it as a JPEG and
+    /// describes it.
+    fn photo(&self, camera: &str, path: &str) -> io::Result<String>;
+    /// Lists the sensor drivers the kernel offers for a camera's socket.
+    fn camera_probe(&self, camera: &str, pulse: Option<u32>) -> io::Result<String>;
+    /// Reads camera hardware registers, for debugging.
+    fn camera_peek(&self, address: u32, count: usize) -> io::Result<String>;
+    /// Writes one camera hardware register, for debugging.
+    fn camera_poke(&self, address: u32, value: u32) -> io::Result<String>;
+    fn camera_mclk(&self, camera: &str) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -153,6 +174,31 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
         ("recv", args) => match args.split_once(' ').map(|(path, port)| (path, port.trim().parse::<u16>())) {
             Some((path, Ok(port))) => report(out, platform.receive_file(path, port).map(|bytes| format!("received {bytes} bytes"))),
             _ => writeln!(out, "usage: recv NEW_FILE PORT"),
+        },
+        ("camera", rest) => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["probe", camera @ ("rear" | "front")] => report(out, platform.camera_probe(camera, None)),
+            ["probe", camera @ ("rear" | "front"), pin] => match pin.parse::<u32>() {
+                Ok(pin) if pin < 96 => report(out, platform.camera_probe(camera, Some(pin))),
+                _ => writeln!(out, "usage: camera probe rear|front [PIN], PIN 0-95"),
+            },
+            ["mclk", camera @ ("rear" | "front")] => report(out, platform.camera_mclk(camera)),
+            ["poke", address, value] => {
+                let parse = |text: &str| u32::from_str_radix(text.trim_start_matches("0x"), 16);
+                match (parse(address), parse(value)) {
+                    (Ok(address), Ok(value)) => report(out, platform.camera_poke(address, value)),
+                    _ => writeln!(out, "usage: camera poke HEX_ADDRESS HEX_VALUE"),
+                }
+            }
+            ["peek", address, rest @ ..] if rest.len() <= 1 => {
+                let address = u32::from_str_radix(address.trim_start_matches("0x"), 16);
+                let count = rest.first().map_or(Ok(1), |c| c.parse::<usize>());
+                match (address, count) {
+                    (Ok(address), Ok(count)) => report(out, platform.camera_peek(address, count)),
+                    _ => writeln!(out, "usage: camera peek HEX_ADDRESS [COUNT]"),
+                }
+            }
+            [camera @ ("rear" | "front"), path] => report(out, platform.photo(camera, path)),
+            _ => writeln!(out, "usage: camera rear|front NEW_FILE, or camera probe rear|front [PIN]"),
         },
         ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
         ("reboot", target @ ("download" | "recovery")) => {
@@ -267,6 +313,21 @@ mod tests {
         fn receive_file(&self, path: &str, port: u16) -> io::Result<u64> {
             Ok((path.len() + usize::from(port)) as u64)
         }
+        fn photo(&self, camera: &str, path: &str) -> io::Result<String> {
+            Ok(format!("photo {camera} {path}"))
+        }
+        fn camera_probe(&self, camera: &str, pulse: Option<u32>) -> io::Result<String> {
+            Ok(format!("probe {camera} {pulse:?}"))
+        }
+        fn camera_peek(&self, address: u32, count: usize) -> io::Result<String> {
+            Ok(format!("peek {address:x} {count}"))
+        }
+        fn camera_poke(&self, address: u32, value: u32) -> io::Result<String> {
+            Ok(format!("poke {address:x} {value:x}"))
+        }
+        fn camera_mclk(&self, camera: &str) -> io::Result<String> {
+            Ok(format!("mclk {camera}"))
+        }
     }
 
     fn session(input: &str, fake: &Fake) -> String {
@@ -289,6 +350,33 @@ mod tests {
         assert!(!text.contains("line 58"));
         assert!(session("dmesg\n", &Fake::default()).contains("line 11\n"));
         assert!(session("dmesg x\n", &Fake::default()).contains("usage"));
+    }
+
+    #[test]
+    fn camera_takes_a_side_and_a_file() {
+        let fake = Fake::default();
+        assert!(session("camera rear /data/a.jpg
+", &fake).contains("photo rear /data/a.jpg"));
+        assert!(session("camera front /data/b.jpg
+", &fake).contains("photo front /data/b.jpg"));
+        assert!(session("camera probe front
+", &fake).contains("probe front"));
+        assert!(session("camera probe front 79
+", &fake).contains("probe front Some(79)"));
+        assert!(session("camera probe front 96
+", &fake).contains("usage: camera probe"));
+        assert!(session("camera peek 0x15008200 4
+", &fake).contains("peek 15008200 4"));
+        assert!(session("camera peek zz
+", &fake).contains("usage"));
+        assert!(session("camera poke 10211c80 5666646
+", &fake).contains("poke 10211c80 5666646"));
+        assert!(session("camera mclk rear
+", &fake).contains("mclk rear"));
+        assert!(session("camera back /data/a.jpg
+", &fake).contains("usage"));
+        assert!(session("camera rear
+", &fake).contains("usage"));
     }
 
     #[test]

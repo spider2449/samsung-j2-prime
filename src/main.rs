@@ -7,6 +7,8 @@
 mod alpine;
 #[cfg(any(target_os = "linux", test))]
 mod battery;
+#[cfg(target_os = "linux")]
+mod camera;
 #[cfg(any(target_os = "linux", test))]
 mod bluetooth;
 #[cfg(any(target_os = "linux", test))]
@@ -28,6 +30,8 @@ mod input;
 mod network;
 #[cfg(target_os = "linux")]
 mod pid1;
+#[cfg(any(target_os = "linux", test))]
+mod photo;
 mod probe;
 #[cfg(any(target_os = "linux", test))]
 mod properties;

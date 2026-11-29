@@ -576,6 +576,51 @@ about 7 minutes the page showed `21.60 C, 60.70%, battery 53%` at -95 dBm, match
 minutes. Whether the values match the sensor's display was not checked. The other
 formats are only unit tested, as on the A32. The scan was turned off again afterwards.
 
+## Camera
+
+`camera rear|front NEW_FILE` on the console takes a photo and saves it as a JPEG
+(`src/camera.rs`, `src/photo.rs`, ported from amazing-a32-os 8594d69). The ISP is
+MediaTek's MT6735 D1 layout (`camera_isp_D1.c`), which matches the MT6795 HAL's
+`isp_reg.h`, not the A32's: IMGO at 0x7300, `FMT_SEL_P1` 0x4028, `SEL_P1` 0x4034,
+M4U port 14 for IMGO. Pass 1 writes pure raw RAW10 from TG1. The seninf and MIPI
+values match the A32 code and the registers stock Android had.
+
+| Camera | Socket, list index | Sensor | Seninf, lanes | MCLK pad | Grab |
+|---|---|---|---|---|---|
+| Rear | 1, 0 | IMX219 (I2C 0x1a) | seninf1 / CSI0, 4 | GPIO 45 | 3264x2456 from pixel 8 |
+| Front | 2, 1 | S5K5E3YX (I2C 0x10) | seninf2 / CSI1, 2 | GPIO 46 | 2576x1932 |
+
+Both open through `kd_camera_hw` in the stock kernel's order: set driver, set
+current, open. Samsung's power code turns on `vcama`, `vcamd` and `vcamio`, raises
+the enable pin (GPIO 12 front, 44 rear) and sets the TG's clock enable. The camera
+I2C bus is GPIO 47 and 48, pulled up to `vcamio`.
+
+The sensors at first never answered on I2C (`I2C_ACKERR`). The pins, pad drive,
+clock tree, seninf TG values and the power sequence all matched Android. Sampling
+the MCLK pads' input level showed that no clock left the chip. A second session
+under stock Android found why (`scripts/android/mclk_steps.py`, `sensor_open.py`):
+**each TG's MCLK reaches its pad only while that seninf block is enabled**, bit 0 of
+`SENINF1_CTRL` (0x15008100) for the rear and `SENINF2_CTRL` (0x15008500) for the
+front. Android's HAL sets those at its init. `mclk()` now sets them first.
+
+Under stock Android, clearing seninf 0x200 bit 29 or 31 stops the rear MCLK at
+once, while the MIPI analog registers, the GPIO pad registers and the ISP's
+`TG_SEN_MODE` and `CTL_CLK_EN` do not gate it. GPIO 79 and `vcn28`, high or on during
+Android's preview, belong to the connectivity chip (GPS tagging), not the camera.
+
+First photos (2026-11-29): front 966x1288, upright; rear 1228x1632, out of focus
+because the autofocus driver (`MAINAF`) is not used yet. Both look grey with a
+green and magenta cast: there is no black level subtraction or white balance yet.
+
+Debug commands: `camera probe rear|front [PIN]` sets each list index and opens it,
+sampling the clocks, pins and supplies through the open; `camera mclk rear|front`
+turns one MCLK on and counts changes on its pad; `camera peek` and `camera poke`
+read and write the ISP, seninf, MIPI and GPIO registers through `/dev/camera-isp`.
+The 0x10000000 mapping the driver allows does not show the clock generator: its
+reads do not match the kernel's `/proc/clkmgr/mux_test`, and writes are ignored.
+With debugfs mounted, `echo 'file kd_camera_hw.c +p' >
+/sys/kernel/debug/dynamic_debug/control` logs the power sequence.
+
 ## Hardware not yet used
 
 Found on 2026-11-29 from the running init, read-only (`/sys`, `/proc`, the device
@@ -585,8 +630,8 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 
 | Part | Kernel side | Notes |
 |---|---|---|
-| Rear camera, Sony IMX219, 8 MP | `kd_camera_hw` (242), I2C 0-0034, autofocus `MAINAF` at 0-0018 | Sensor list in `libcameracustom.so` |
-| Front camera, Samsung S5K5E3YX, 5 MP | `kd_camera_hw_bus2` (241), I2C 0-0020 | `/sys/class/camera/front/front_camfw` |
+| Rear camera, Sony IMX219, 8 MP | `kd_camera_hw` (242), I2C 0-0034, autofocus `MAINAF` at 0-0018 | Sensor list in `libcameracustom.so`. Photos work, autofocus not used (see Camera) |
+| Front camera, Samsung S5K5E3YX, 5 MP | `kd_camera_hw_bus2` (241), I2C 0-0020 | `/sys/class/camera/front/front_camfw`. Photos work (see Camera) |
 | ISP, sensor interface, MIPI | `camera-isp` (244), ION (10:62), M4U, `MTK_SMI` (245) | Device tree `ispsys`: 0x15004000+0x9000, 0x1500d000, 0x15000000+0x10000, 0x10215000+0x3000, 0x10211000 |
 | Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | |
 | Audio | ALSA card `mt-snd-card`, 23 PCM devices | Speaker, microphone, headset; `ACCDET` reports the jack |
@@ -675,6 +720,17 @@ a restart, `/data` mounted, Wi-Fi joined in 18 s and SSH worked.
 `/data` was backed up first to `phone-tools/backup/data-2026-11-29/data.tar.gz`
 (31 MB, checked by MD5 against a second read on the phone), in case Android asks for
 a reset.
+
+A second session the same evening looked for the camera's missing MCLK (see
+Camera). Android again stayed on its boot animation with the init's `/data` and was
+wiped from recovery; USB debugging was turned on by hand, the Magisk app installed
+with adb, and Alpine unpacked with the BusyBox inside the Magisk APK
+(`lib/armeabi-v7a/libbusybox.so`), because Magisk's own was not set up yet. New
+stages: `capture.sh dyndbg` before opening the camera (kernel camera debug messages
+on, logs cleared) and `capture.sh camclk NAME` during preview (clock tree, pinctrl,
+regulators, MCLK pad samples). Back on the init, `userdata` was formatted with
+`mke2fs` and restored from `j2-restore/data.tar.gz` on the SD card, with the
+BusyBox stored next to it.
 
 ## Watchdog
 

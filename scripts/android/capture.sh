@@ -9,6 +9,10 @@
 #   capture.sh base                      everything that needs no special state
 #   capture.sh snap NAME                 mixer, PCM, pins, clocks, logs, now
 #   capture.sh cam NAME                  snap, plus ISP and sensor-interface registers
+#   capture.sh dyndbg                    camera driver debug messages on, logs
+#                                        cleared, before opening the camera
+#   capture.sh camclk NAME               during preview: clock tree, pinctrl, MCLK
+#                                        pad levels, registers and both logs
 #   capture.sh trace-start NAME PROCESS  strace a process's device calls
 #   capture.sh trace-stop NAME
 set -u
@@ -137,6 +141,38 @@ case $stage in
         cat /proc/version > $out/version.txt
         ls -lR system/lib/hw system/vendor > $out/listing.txt 2>&1
         ls -l $out
+        ;;
+    dyndbg)
+        # The Rust init finds no clock on the MCLK pads although the kernel says
+        # it is on; these record what Android has that it lacks.
+        grep -q " /sys/kernel/debug " /proc/mounts || mount -t debugfs none /sys/kernel/debug
+        for f in kd_sensorlist.c kd_camera_hw.c camera_isp_D1.c; do
+            echo "file $f +p" > /sys/kernel/debug/dynamic_debug/control
+        done
+        grep -cE "kd_sensorlist|kd_camera_hw|camera_isp_D1" /sys/kernel/debug/dynamic_debug/control
+        logcat -G 4M 2>/dev/null
+        logcat -b all -c
+        dmesg -c > $out/dmesg-before.txt 2>&1
+        ;;
+    camclk)
+        grep -q " /sys/kernel/debug " /proc/mounts || mount -t debugfs none /sys/kernel/debug
+        cp /data/local/tmp/cam_dump.py /data/local/tmp/mclk_sample.py $TOP/
+        alp python3 /mnt/j2cap/mclk_sample.py > $out/mclk-pads.txt 2>&1
+        alp python3 /mnt/j2cap/cam_dump.py /mnt/j2cap/$name/regs-1.txt > $out/cam-dump.log 2>&1
+        cat /sys/kernel/debug/clk/clk_summary > $out/clk_summary.txt 2>&1
+        for c in camtg_sel univpll_d26 img_image_sen_tg img_image_sen_cam scam_sel; do
+            for f in /sys/kernel/debug/clk/$c/* /sys/kernel/debug/clk/*/$c/* /sys/kernel/debug/clk/*/*/$c/*; do
+                [ -f "$f" ] && echo "$f $(cat $f 2>&1)"
+            done
+        done > $out/clk-camera.txt 2>&1
+        for f in mux_test mux_stat pll_stat subsys_stat clk_stat; do echo "## $f"; cat /proc/clkmgr/$f; done > $out/clkmgr.txt 2>&1
+        for f in pinmux-pins pinconf-pins pinctrl-handles; do
+            echo "## $f"; cat /sys/kernel/debug/pinctrl/*/$f /sys/kernel/debug/pinctrl/$f 2>/dev/null
+        done > $out/pinctrl.txt 2>&1
+        cat /sys/kernel/debug/regulator/regulator_summary > $out/regulators.txt 2>&1
+        alp python3 /mnt/j2cap/mclk_sample.py > $out/mclk-pads-2.txt 2>&1
+        snap $out
+        logcat -b all -d > $out/logcat-all.txt 2>&1
         ;;
     trace-start)
         process=${3:?process}

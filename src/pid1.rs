@@ -14,6 +14,7 @@
 
 use crate::battery;
 use crate::bluetooth;
+use crate::camera;
 use crate::charger;
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
@@ -1527,6 +1528,35 @@ impl Platform for KernelPlatform {
         crate::alpine::with_open_port(port, || crate::transfer::receive(path, port))
     }
 
+    fn photo(&self, camera: &str, path: &str) -> io::Result<String> {
+        // Like `recv`, never replace an existing file.
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let photo = take_photo(camera)?;
+        file.write_all(&photo.jpeg)?;
+        Ok(format!("{}, saved to {path}", describe_photo(camera, &photo)))
+    }
+
+    fn camera_peek(&self, address: u32, count: usize) -> io::Result<String> {
+        camera::peek(address, count)
+    }
+
+    fn camera_mclk(&self, name: &str) -> io::Result<String> {
+        camera::mclk_test(if name == "front" { 2 } else { 1 })
+    }
+
+    fn camera_poke(&self, address: u32, value: u32) -> io::Result<String> {
+        log(&format!("camera: poke {address:08x} {value:08x}"));
+        camera::poke(address, value)
+    }
+
+    fn camera_probe(&self, name: &str, pulse: Option<u32>) -> io::Result<String> {
+        let socket = if name == "front" { 2 } else { 1 };
+        let report = camera::probe(socket, pulse)?;
+        let results: Vec<&str> = report.lines().filter(|line| line.starts_with("index")).collect();
+        log(&format!("camera: probed {name} (pulse {pulse:?}): {}", results.join("; ")));
+        Ok(format!("{report}The kernel log names each index's driver (dmesg)."))
+    }
+
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>> {
         // Output goes to a file instead of a pipe, so that a background program
         // started by the line cannot keep this call waiting.
@@ -1543,6 +1573,44 @@ impl Platform for KernelPlatform {
         }
         Ok(text)
     }
+}
+
+/// JPEG quality for photos, as on the A32.
+const PHOTO_QUALITY: u32 = 85;
+
+/// Takes a photo with the named camera ("rear" or "front") and logs the result.
+fn take_photo(name: &str) -> io::Result<camera::Photo> {
+    if CHARGING_ONLY.load(Ordering::Acquire) {
+        return Err(io::Error::other("not available in charger mode"));
+    }
+    let camera = camera::by_name(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("no camera named {name}")))?;
+    match camera::take(camera, PHOTO_QUALITY) {
+        Ok(photo) => {
+            log(&format!("camera: {}", describe_photo(name, &photo)));
+            Ok(photo)
+        }
+        Err(err) => {
+            log(&format!("camera: {name} photo failed: {err}"));
+            Err(err)
+        }
+    }
+}
+
+fn describe_photo(name: &str, photo: &camera::Photo) -> String {
+    format!(
+        "{name} photo {}x{}, {} bytes, shutter {} lines, gain {:.2}x, level {:.0}, {} frames in {} ms, sensor frame {}x{}",
+        photo.width,
+        photo.height,
+        photo.jpeg.len(),
+        photo.exposure.shutter,
+        photo.exposure.gain as f32 / crate::photo::UNIT_GAIN as f32,
+        photo.mean_level,
+        photo.frames,
+        photo.elapsed.as_millis(),
+        photo.sensor_frame.0,
+        photo.sensor_frame.1,
+    )
 }
 
 /// A stock program with the environment Android gives it.
@@ -1624,7 +1692,7 @@ pub(crate) fn cstring(value: &str) -> io::Result<CString> {
     CString::new(value).map_err(|_| io::ErrorKind::InvalidInput.into())
 }
 
-fn mount_fs(fstype: &str, target: &str) -> io::Result<()> {
+pub(crate) fn mount_fs(fstype: &str, target: &str) -> io::Result<()> {
     fs::create_dir_all(target)?;
     let source = cstring(fstype)?;
     let target = cstring(target)?;
