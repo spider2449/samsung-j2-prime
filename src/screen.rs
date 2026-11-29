@@ -24,6 +24,7 @@ pub struct Status {
     /// The saved network's name.
     pub network: String,
     pub ssh: String,
+    pub bluetooth: String,
     /// The newest log lines, oldest first.
     pub log: Vec<String>,
 }
@@ -59,6 +60,7 @@ pub fn draw(canvas: &mut Canvas, width: u32, bottom: u32, status: &Status) {
         ("WIFI", status.wifi.clone()),
         ("NETWORK", status.network.clone()),
         ("SSH", status.ssh.clone()),
+        ("BT", status.bluetooth.clone()),
     ];
     for (label, value) in rows {
         canvas.draw_text(MARGIN, y, ROW_SCALE, label, DIM);
@@ -193,6 +195,7 @@ mod tests {
             wifi: "192.168.1.20/24".into(),
             network: "a network name longer than the row".into(),
             ssh: "running".into(),
+            bluetooth: "scanning, 24 heard".into(),
             log: (0..200).map(|n| format!("line {n} {}", "x".repeat(100))).collect(),
         };
         canvas.clear(BACKGROUND);

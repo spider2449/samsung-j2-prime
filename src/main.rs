@@ -8,6 +8,8 @@ mod alpine;
 #[cfg(any(target_os = "linux", test))]
 mod battery;
 #[cfg(any(target_os = "linux", test))]
+mod bluetooth;
+#[cfg(any(target_os = "linux", test))]
 // The DHCP server half is for a USB network, not ported yet.
 #[allow(dead_code)]
 mod dhcp;

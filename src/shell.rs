@@ -23,6 +23,8 @@ const HELP: &str = "commands:
                         use double quotes around a value with spaces
   wifi forget           leave the network and erase its saved details
   dhcp                  get a new Wi-Fi address now
+  bluetooth             show the BLE scan and the devices heard
+  bluetooth on|off      start or stop the BLE scan, kept for later starts
   alpine LINE           run LINE with the shell of Alpine in /data/alpine
   recv NEW_FILE PORT    save one TCP connection's data, unauthenticated;
                         check it with sha1sum afterwards
@@ -50,6 +52,8 @@ pub trait Platform {
     fn wifi_join(&self, credentials: &crate::wifi::Credentials) -> io::Result<String>;
     fn wifi_forget(&self) -> io::Result<String>;
     fn dhcp(&self) -> io::Result<String>;
+    /// Turns the BLE scan on or off and keeps that choice, or with `None` describes it.
+    fn bluetooth(&self, switch: Option<bool>) -> io::Result<String>;
     /// Runs a line with Alpine's shell and returns its output.
     fn run_alpine(&self, line: &str) -> io::Result<Vec<u8>>;
     /// Saves one incoming connection's data to a new file and returns its length.
@@ -131,6 +135,9 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
             }
         }
         ("dhcp", "") => report(out, platform.dhcp()),
+        ("bluetooth", "") => report(out, platform.bluetooth(None)),
+        ("bluetooth", "on") => report(out, platform.bluetooth(Some(true))),
+        ("bluetooth", "off") => report(out, platform.bluetooth(Some(false))),
         ("alpine", "") => writeln!(out, "usage: alpine LINE"),
         ("alpine", rest) => match platform.run_alpine(rest) {
             Ok(bytes) => {
@@ -251,6 +258,9 @@ mod tests {
         fn dhcp(&self) -> io::Result<String> {
             Ok("address 192.0.2.5/24".into())
         }
+        fn bluetooth(&self, switch: Option<bool>) -> io::Result<String> {
+            Ok(format!("bluetooth {switch:?}"))
+        }
         fn run_alpine(&self, line: &str) -> io::Result<Vec<u8>> {
             Ok(format!("alpine ran {line}").into_bytes())
         }
@@ -322,6 +332,15 @@ mod tests {
         let text = session("sh ls -l /system | head\nsh\n", &Fake::default());
         assert!(text.contains("ran ls -l /system | head\n"));
         assert!(text.contains("usage: sh LINE"));
+    }
+
+    #[test]
+    fn bluetooth_takes_on_or_off() {
+        let fake = Fake::default();
+        assert!(session("bluetooth\n", &fake).contains("bluetooth None"));
+        assert!(session("bluetooth on\n", &fake).contains("bluetooth Some(true)"));
+        assert!(session("bluetooth off\n", &fake).contains("bluetooth Some(false)"));
+        assert!(session("bluetooth maybe\n", &fake).contains("unknown command"));
     }
 
     #[test]

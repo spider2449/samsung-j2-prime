@@ -432,8 +432,9 @@ starts unless all rules were applied. `recv` opens its port only while it runs. 
 ## Web status page
 
 `http://PHONE_ADDRESS/` shows the rows of the panel's home page (uptime, battery, data,
-USB, Wi-Fi, network, SSH) and the last 40 lines of the persistent log. It reloads itself
-every 15 seconds. `/status.json` has the same values for scripts. The page only reads: it
+USB, Wi-Fi, network, SSH, Bluetooth) and the last 40 lines of the persistent log. It
+reloads itself every 15 seconds. `/status.json` has the same values for scripts, and
+`/bluetooth.json` the devices the BLE scan heard (see Bluetooth). The page only reads: it
 takes nothing but the path, so it has no login, and the firewall only lets private
 addresses reach port 80. It is part of the init (`src/web.rs`, ported from amazing-a32-os
 at 8073ff8), with no web server program, and does not run in charger mode.
@@ -473,7 +474,7 @@ Tested on 2026-11-29 over `ssh j2` with the flashed image and Wi-Fi connected:
 - Wi-Fi stayed connected while Bluetooth was on (ping to the router 1.7 ms after).
 
 Not tested: sending, such as advertising or connecting to a device, and classic
-Bluetooth. Nothing in the system uses Bluetooth yet.
+Bluetooth.
 
 To repeat, with `python3` installed in Alpine (`apk add python3`). Only the first half
 of each address is printed, to keep nearby devices private:
@@ -481,6 +482,45 @@ of each address is printed, to keep nearby devices private:
 ```sh
 scripts/bt-test.sh
 ```
+
+### BLE scan
+
+The init can run a passive BLE scan itself (`src/bluetooth.rs`, ported from
+amazing-a32-os at 8d58c61). It only listens: it sends nothing over the air. It keeps a
+list of the devices heard in the last 10 minutes, at most 256, with address, signal
+strength and the name a device advertises, if any. Most devices nearby use changing
+random addresses and send no name.
+
+| Command | What it does |
+|---|---|
+| `bluetooth` | The state and the 20 strongest devices heard |
+| `bluetooth on` | Starts the scan and keeps the choice in `/data/j2/bluetooth`, so it also runs after a restart |
+| `bluetooth off` | Stops the scan, which turns Bluetooth off, and removes that file |
+
+The panel's home page has a `BT` row, such as `scanning, 24 heard`, and so has the web
+status page. `http://PHONE_ADDRESS/bluetooth.json` lists the devices, strongest first.
+The scan is off unless chosen, and does not run in charger mode. It waits for the Wi-Fi
+start, which makes `/dev/stpbt` and starts the chip both share, and retries every 30 s
+after a failure. It listens 30 ms of every 300 ms.
+
+It stays off by default because it slows Wi-Fi, as on the A32, where receiving lost 18
+to 32%. Measured here on 2026-11-29 by copying 16 MiB over `ssh j2` each way, two runs
+each, with the phone 2 minutes after a start:
+
+| Scan | Phone receives | Phone sends |
+|---|---|---|
+| Off | 3.53, 3.78 MiB/s | 3.58, 3.59 MiB/s |
+| On | 2.69, 2.64 MiB/s | 2.77, 2.82 MiB/s |
+
+That is about 25% less either way. SSH's encryption on the phone's CPU may limit both
+numbers, so the radio may be able to do more, but the comparison holds.
+
+Tested on 2026-11-29 with the flashed image: `bluetooth on` started scanning within 1 s
+and heard 10 devices at once and 16 after 12 s. The `BT` row showed on the panel (seen
+by screenshot), and `/status.json` and `/bluetooth.json` matched the console. After a
+restart with the scan on, it started 1 s after the Wi-Fi start (`[13.21] bluetooth:
+scanning`), and Wi-Fi joined at 25.3 s, as without it. `bluetooth off` logged `scan
+stopped` and removed the setting.
 
 ## Watchdog
 
