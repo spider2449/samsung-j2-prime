@@ -32,6 +32,7 @@ Read from the running phone.
 | Watchdog | The `wdtk-0` to `wdtk-3` kernel threads kick it every 20 s on their own (`kick Ex WDT` in the kernel log), so it only catches a hung kernel; the init watches its own loops (see Watchdog). `/proc/wdk` read `2 20 -1 1` under the Rust init; stock Android writes `0 20 30`. MediaTek's `hang_detect` logs `hang_detect disabled` without Android. The Rust init ran 218 s without a reset |
 | USB gadget | `/sys/class/android_usb/android0`, with `acm`. `ttyGS0` is 229:0 |
 | `kernel.panic` | 1, so the phone restarts 1 second after a kernel panic |
+| Bluetooth | No kernel Bluetooth stack: no `/sys/class/bluetooth` and no `vhci`, so BlueZ cannot run. MediaTek's `/dev/stpbt` (192:0) takes HCI commands directly. See Bluetooth |
 
 Partitions that cannot be restored from firmware and must never be written:
 `nvram` (p2), `nvdata` (p11), `EFS` (p10), `proinfo` (p19), plus Samsung's `PARAM`,
@@ -449,6 +450,37 @@ values matching the panel), `404` for `/nope` and `/../etc/passwd`, `200` for
 `GARBAGE`, and a request answered after 4.9 s while a silent connection was open. The
 log shows `web: status page on port 80` right after `firewall: ready`, and
 `iptables -S INPUT` lists the three port 80 rules after the SSH ones.
+
+## Bluetooth
+
+As on the A32, the kernel has no Bluetooth stack, so BlueZ and `bluetoothctl` cannot run.
+The radio is still usable through `/dev/stpbt` (major 192, `mtk_stp_BT_chrdev`),
+MediaTek's character device, which takes HCI commands as H4 packets, the way Android's
+Bluetooth library uses it. Opening it turns Bluetooth on through the WMT driver, and
+closing it turns it off. The init already creates the device with the other WMT devices
+for Wi-Fi (`src/network.rs`).
+
+Tested on 2026-11-29 over `ssh j2` with the flashed image and Wi-Fi connected:
+
+- HCI reset worked. The chip reports HCI version 8, which is Bluetooth 4.2, revision
+  `0x1329`, from manufacturer `0x0046`, MediaTek. A vendor event (`0xff`) comes before
+  the version reply.
+- The Bluetooth address read `00:00:46:03:21:01`, which looks like a default, like the
+  A32's `00:00:46:03:35:01`. Android sets the real one from NVRAM, and where this phone
+  keeps it has not been checked.
+- A passive BLE scan of 8 seconds received 287 and 334 advertisements from 27 and 24
+  devices, in two runs, the strongest at -71 dBm.
+- Wi-Fi stayed connected while Bluetooth was on (ping to the router 1.7 ms after).
+
+Not tested: sending, such as advertising or connecting to a device, and classic
+Bluetooth. Nothing in the system uses Bluetooth yet.
+
+To repeat, with `python3` installed in Alpine (`apk add python3`). Only the first half
+of each address is printed, to keep nearby devices private:
+
+```sh
+scripts/bt-test.sh
+```
 
 ## Watchdog
 
