@@ -576,6 +576,61 @@ about 7 minutes the page showed `21.60 C, 60.70%, battery 53%` at -95 dBm, match
 minutes. Whether the values match the sensor's display was not checked. The other
 formats are only unit tested, as on the A32. The scan was turned off again afterwards.
 
+## Hardware not yet used
+
+Found on 2026-11-29 from the running init, read-only (`/sys`, `/proc`, the device
+tree, the I2C buses and the stock ramdisk's `fstab.mt6735`). Parts on an I2C bus
+with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-grip`,
+`strobe_main`) are alternatives the board does not fit, as on the A32.
+
+| Part | Kernel side | Notes |
+|---|---|---|
+| Rear camera, Sony IMX219, 8 MP | `kd_camera_hw` (242), I2C 0-0034, autofocus `MAINAF` at 0-0018 | Sensor list in `libcameracustom.so` |
+| Front camera, Samsung S5K5E3YX, 5 MP | `kd_camera_hw_bus2` (241), I2C 0-0020 | `/sys/class/camera/front/front_camfw` |
+| ISP, sensor interface, MIPI | `camera-isp` (244), ION (10:62), M4U, `MTK_SMI` (245) | Device tree `ispsys`: 0x15004000+0x9000, 0x1500d000, 0x15000000+0x10000, 0x10215000+0x3000, 0x10211000 |
+| Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | |
+| Audio | ALSA card `mt-snd-card`, 23 PCM devices | Speaker, microphone, headset; `ACCDET` reports the jack |
+| Accelerometer, Bosch BMA254 | input `accelerometer_sensor`, I2C 22-0018 | |
+| Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | No light sensor was found |
+| Vibrator | `timed_output/vibrator` (`sec_vib`) | |
+| Keys | `mtk-kpd`, `gpio_keys` | |
+| GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | |
+| FM radio | `fm` driver | Uses the headset cable as its antenna |
+| microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Stock Android mounts it with vold as vfat |
+| Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd`, `rild` | No SIM here |
+| GPU | `mali0` | Needs the stock blob |
+
+### Hardware capture
+
+The camera's sensor interface and ISP are set up by MediaTek's closed camera HAL, as
+on the A32, and audio routes, GPS and FM by other stock daemons. To copy their settings,
+the phone runs stock Android with Magisk once more, and `scripts/android/` records what
+Android does:
+
+1. `scripts/android/prepare-data.sh`, under the Rust init, writes adb's settings and
+   this computer's key into `/data`, and `/data/adb/service.d/j2-helper.sh`, which
+   Magisk runs as root to let adb's shell use `su` without the Magisk app.
+2. `scripts/flash-boot.sh phone-tools/downloads/firmware/magisk-boot.img`.
+3. `scripts/android/run-capture.sh STAGE ...` runs `capture.sh` as root: `base`, then
+   `snap NAME` or `cam NAME` in each state (camera preview, playback, recording,
+   headset, FM, GPS, SD card), and `trace-start`/`trace-stop` to `strace` a daemon.
+   Alpine's tools run from `/data/alpine` through musl's loader. Results go to
+   `phone-tools/backup/android-capture`, out of git, because logs and properties
+   hold device identifiers.
+4. Flash `target/j2-boot.img` again, and `prepare-data.sh --remove`.
+
+`cam_dump.py` reads the camera registers through `/dev/camera-isp` mappings. The ranges
+and the interrupt status registers it skips come from MediaTek's MT6735 ISP driver
+(`drivers/misc/mediatek/cameraisp/src/mt6735/camera_isp_D1.c`, which the MT6737T
+builds; read in a public 3.18 MT6735/37 kernel tree, not Samsung's own). Its interrupt
+handlers read those registers and never write them back, so a read from user space
+may clear one and lose an interrupt. `/proc/driver/isp_reg` and `camio_reg` print
+nothing: their handlers are stubs.
+
+`/data` was backed up first to `phone-tools/backup/data-2026-11-29/data.tar.gz`
+(31 MB, checked by MD5 against a second read on the phone), in case Android asks for
+a reset.
+
 ## Watchdog
 
 The kernel only watches itself: its `wdtk` threads kick the hardware watchdog (see
