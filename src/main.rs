@@ -43,6 +43,10 @@ mod usb;
 // Only the init uses it; host tests build the decisions alone.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod watchdog;
+#[cfg(any(target_os = "linux", test))]
+// The server loop is in the init; host tests check the text it serves.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod web;
 // The signal level and gratuitous ARP helpers from amazing-a32-os are not used yet.
 #[allow(dead_code)]
 mod wifi;

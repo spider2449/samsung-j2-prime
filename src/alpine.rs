@@ -35,10 +35,10 @@ const SERVICE_CHECK: Duration = Duration::from_secs(5);
 
 const IPTABLES: &str = "/system/bin/iptables";
 const IP6TABLES: &str = "/system/bin/ip6tables";
-// SSH is only for local networks. A router that forwards a port does not change the
-// source address, so this also refuses the internet.
+// SSH and the web status page are only for local networks. A router that forwards a
+// port does not change the source address, so this also refuses the internet.
 const LOCAL_SOURCES: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
-const SSH_PORT: &str = "22";
+const LOCAL_PORTS: &[&str] = &["22", crate::web::PORT_TEXT];
 
 const MS_BIND: c_ulong = 4096;
 const MS_REC: c_ulong = 16384;
@@ -81,8 +81,10 @@ pub fn apply_firewall() -> io::Result<()> {
         // DHCP replies, which are broadcast and so never look like an open connection.
         vec!["-A", "INPUT", "-p", "udp", "--dport", "68", "-j", "ACCEPT"],
     ];
-    for source in LOCAL_SOURCES {
-        rules.push(vec!["-A", "INPUT", "-p", "tcp", "--dport", SSH_PORT, "-s", source, "-j", "ACCEPT"]);
+    for port in LOCAL_PORTS {
+        for source in LOCAL_SOURCES {
+            rules.push(vec!["-A", "INPUT", "-p", "tcp", "--dport", port, "-s", source, "-j", "ACCEPT"]);
+        }
     }
     for rule in &rules {
         table_command(IPTABLES, rule)?;

@@ -421,10 +421,34 @@ with a `j2 ssh-ed25519 ...` line in `known_hosts`. Test results:
 ## Firewall
 
 The init sets the firewall with the stock `iptables` before Wi-Fi starts. Incoming traffic
-is dropped, except replies to connections from the phone, ping, DHCP replies, and SSH from
-private addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). All incoming IPv6 is
-dropped. `sshd` does not start unless all rules were applied. `recv` opens its port only
-while it runs. The `state` match works.
+is dropped, except replies to connections from the phone, ping, DHCP replies, and SSH and
+the web status page from private addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`). All incoming IPv6 is dropped. Neither `sshd` nor the web status page
+starts unless all rules were applied. `recv` opens its port only while it runs. The
+`state` match works. `sh /system/bin/iptables -S INPUT` on the console lists the rules
+(`ssh j2` lands in Alpine, which has no `iptables`).
+
+## Web status page
+
+`http://PHONE_ADDRESS/` shows the rows of the panel's home page (uptime, battery, data,
+USB, Wi-Fi, network, SSH) and the last 40 lines of the persistent log. It reloads itself
+every 15 seconds. `/status.json` has the same values for scripts. The page only reads: it
+takes nothing but the path, so it has no login, and the firewall only lets private
+addresses reach port 80. It is part of the init (`src/web.rs`, ported from amazing-a32-os
+at 8073ff8), with no web server program, and does not run in charger mode.
+
+Requests are served one at a time, so that no client can use up the phone's memory or
+threads. A client that connects and sends nothing therefore delays the others by up to
+5 seconds, its time limit. Requests over 4 KiB get `431`, other methods than `GET` get
+`405`, a malformed request line `400`, and other paths `404`. The SSID and log lines are
+escaped, so a network name cannot add HTML to the page.
+
+Tested from the PC on 2026-11-29 with the flashed image: the page and the JSON (`200`,
+values matching the panel), `404` for `/nope` and `/../etc/passwd`, `200` for
+`/status.json?x=1`, `405` for `POST`, `431` for 6000 bytes of headers, `400` for
+`GARBAGE`, and a request answered after 4.9 s while a silent connection was open. The
+log shows `web: status page on port 80` right after `firewall: ready`, and
+`iptables -S INPUT` lists the three port 80 rules after the SSH ones.
 
 ## Watchdog
 
