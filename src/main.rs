@@ -33,6 +33,8 @@ mod properties;
 mod screen;
 mod shell;
 #[cfg(any(target_os = "linux", test))]
+mod sensors;
+#[cfg(any(target_os = "linux", test))]
 mod sntp;
 #[cfg(any(target_os = "linux", test))]
 mod storage;

@@ -522,6 +522,35 @@ restart with the scan on, it started 1 s after the Wi-Fi start (`[13.21] bluetoo
 scanning`), and Wi-Fi joined at 25.3 s, as without it. `bluetooth off` logged `scan
 stopped` and removed the setting.
 
+### BLE sensors
+
+While the scan runs, temperature, humidity and battery are read from sensors that
+broadcast them without a key, in `src/sensors.rs` (from amazing-a32-os at 8510074):
+
+| Format | Service data | Used by |
+|---|---|---|
+| Xiaomi MiBeacon, unencrypted | `0xFE95` | Older Xiaomi sensors, such as the round LYWSDCGQ |
+| BTHome v2, unencrypted | `0xFCD2` | Shelly BLU and sensors with open firmware |
+| pvvx and ATC1441 | `0x181A` | Xiaomi LYWSD03MMC and similar with custom firmware |
+
+Encrypted MiBeacon, which newer Xiaomi sensors such as the LYWSD03MMC send with stock
+firmware, needs each sensor's key and is skipped. A MiBeacon advertisement carries
+either the climate or the battery, so a sensor's values are merged as they arrive.
+
+Sensors show under `bluetooth` on the console, in a Sensors table on the web status
+page, and with a `sensor` object in `/bluetooth.json`. Every 5 minutes the latest
+values of each sensor heard since the last write are appended to `/data/j2/sensors.csv`
+(seen from the init's console, not from the Alpine chroot), which moves to
+`sensors.csv.1` at 1 MiB. Any sensor in range is recorded, including a neighbor's,
+because the advertisements are public.
+
+Tested on 2026-11-29 with the flashed image: within 2 minutes of `bluetooth on` a
+MiBeacon sensor at `58:2d:34:...` (a Xiaomi address prefix) read 21.60 C, and after
+about 7 minutes the page showed `21.60 C, 60.70%, battery 53%` at -95 dBm, matching
+`/bluetooth.json`. `sensors.csv` got its header and a row (`21.70,60.70,53`) at 5
+minutes. Whether the values match the sensor's display was not checked. The other
+formats are only unit tested, as on the A32. The scan was turned off again afterwards.
+
 ## Watchdog
 
 The kernel only watches itself: its `wdtk` threads kick the hardware watchdog (see
