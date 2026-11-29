@@ -1,5 +1,4 @@
-//! Power key decoding and timing. Adapted from amazing-a32-os, without its touch
-//! handling.
+//! Power key decoding and timing, adapted from amazing-a32-os, and touch decoding.
 //!
 //! The logic takes the time as an argument and does no I/O, so it runs on the
 //! host in unit tests.
@@ -10,7 +9,17 @@ use std::time::Duration;
 /// the code and the value.
 pub const EVENT_LEN: usize = 16;
 
+const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+/// The touch screen reports 2 slots; a few more cost nothing.
+const MAX_SLOTS: usize = 10;
 const KEY_POWER: u16 = 116;
 const KEY_RELEASED: i32 = 0;
 const KEY_PRESSED: i32 = 1;
@@ -29,11 +38,75 @@ pub enum PowerKeyEvent {
     Released,
 }
 
+/// Splits a raw input event into its type, code and value.
+fn decode(raw: &[u8; EVENT_LEN]) -> (u16, u16, i32) {
+    (
+        u16::from_ne_bytes([raw[8], raw[9]]),
+        u16::from_ne_bytes([raw[10], raw[11]]),
+        i32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]),
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    down: bool,
+    x: i32,
+    y: i32,
+}
+
+/// Tracks the touch screen, which reports multi-touch protocol B: each finger has a
+/// slot, `ABS_MT_SLOT` picks the slot that the next values are for, a tracking ID of
+/// -1 lifts its finger, and values that did not change are not sent again. There is
+/// no `BTN_TOUCH`.
+#[derive(Default)]
+pub struct Touch {
+    slots: [Slot; MAX_SLOTS],
+    current: usize,
+    /// The kernel's buffer overflowed, so the events up to the next report are lost.
+    dropped: bool,
+}
+
+impl Touch {
+    /// Applies a raw event. At the end of each report it returns the position of
+    /// each finger on the screen, in slot order, which is empty once all are lifted.
+    pub fn event(&mut self, raw: &[u8; EVENT_LEN]) -> Option<Vec<(i32, i32)>> {
+        let (kind, code, value) = decode(raw);
+        if self.dropped {
+            // The lost events may have lifted a finger. Without asking the kernel
+            // for each slot, the only safe state is no finger at all. A finger that
+            // stayed down shows again once it is lifted and put back.
+            if (kind, code) == (EV_SYN, SYN_REPORT) {
+                self.dropped = false;
+                self.slots = Default::default();
+                return Some(Vec::new());
+            }
+            return None;
+        }
+        match (kind, code) {
+            (EV_SYN, SYN_DROPPED) => self.dropped = true,
+            (EV_SYN, SYN_REPORT) => {
+                return Some(self.slots.iter().filter(|slot| slot.down).map(|slot| (slot.x, slot.y)).collect());
+            }
+            (EV_ABS, ABS_MT_SLOT) => self.current = usize::try_from(value).unwrap_or(usize::MAX),
+            (EV_ABS, ABS_MT_TRACKING_ID) => self.change_slot(|slot| slot.down = value >= 0),
+            (EV_ABS, ABS_MT_POSITION_X) => self.change_slot(|slot| slot.x = value),
+            (EV_ABS, ABS_MT_POSITION_Y) => self.change_slot(|slot| slot.y = value),
+            _ => {}
+        }
+        None
+    }
+
+    /// Changes the current slot. Values for a slot out of range are ignored.
+    fn change_slot(&mut self, change: impl FnOnce(&mut Slot)) {
+        if let Some(slot) = self.slots.get_mut(self.current) {
+            change(slot);
+        }
+    }
+}
+
 /// Decodes a raw input event. Other keys, event types and auto-repeat are `None`.
 pub fn parse_event(raw: &[u8; EVENT_LEN]) -> Option<PowerKeyEvent> {
-    let kind = u16::from_ne_bytes([raw[8], raw[9]]);
-    let code = u16::from_ne_bytes([raw[10], raw[11]]);
-    let value = i32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let (kind, code, value) = decode(raw);
     if kind != EV_KEY || code != KEY_POWER {
         return None;
     }
@@ -95,6 +168,54 @@ mod tests {
         raw[10..12].copy_from_slice(&code.to_ne_bytes());
         raw[12..16].copy_from_slice(&value.to_ne_bytes());
         raw
+    }
+
+    fn feed(touch: &mut Touch, events: &[(u16, u16, i32)]) {
+        for &(kind, code, value) in events {
+            assert_eq!(touch.event(&raw(kind, code, value)), None);
+        }
+    }
+
+    #[test]
+    fn one_finger_moves_then_lifts() {
+        let mut touch = Touch::default();
+        feed(&mut touch, &[(3, 0x39, 2), (3, 0x30, 5), (3, 0x35, 517), (3, 0x36, 933)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![(517, 933)]));
+        // Only the value that changed is sent.
+        feed(&mut touch, &[(3, 0x36, 900)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![(517, 900)]));
+        feed(&mut touch, &[(3, 0x39, -1)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![]));
+    }
+
+    #[test]
+    fn two_fingers_in_their_slots() {
+        // As captured on the phone: the second finger comes down in slot 1 in the
+        // same report as the first, in slot 0.
+        let mut touch = Touch::default();
+        feed(&mut touch, &[(3, 0x39, 3), (3, 0x35, 415), (3, 0x36, 428), (3, 0x2f, 1), (3, 0x39, 4), (3, 0x35, 161), (3, 0x36, 565)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![(415, 428), (161, 565)]));
+        feed(&mut touch, &[(3, 0x2f, 0), (3, 0x39, -1)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![(161, 565)]));
+    }
+
+    #[test]
+    fn dropped_events_lift_every_finger() {
+        let mut touch = Touch::default();
+        feed(&mut touch, &[(3, 0x39, 1), (3, 0x35, 10)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![(10, 0)]));
+        feed(&mut touch, &[(0, 3, 0), (3, 0x39, 5)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![]));
+        // Events after the next report count again.
+        feed(&mut touch, &[(3, 0x39, 6)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![(0, 0)]));
+    }
+
+    #[test]
+    fn slots_out_of_range_are_ignored() {
+        let mut touch = Touch::default();
+        feed(&mut touch, &[(3, 0x2f, 50), (3, 0x39, 2), (3, 0x2f, -1), (3, 0x39, 3)]);
+        assert_eq!(touch.event(&raw(0, 0, 0)), Some(vec![]));
     }
 
     #[test]

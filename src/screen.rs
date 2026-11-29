@@ -41,7 +41,29 @@ fn fit(text: &str, columns: u32) -> String {
     text.chars().take(columns as usize).collect()
 }
 
-pub fn draw(canvas: &mut Canvas, width: u32, height: u32, status: &Status) {
+/// The fingers' positions, `none` when nothing touches the screen.
+pub fn touch_text(touches: &[(i32, i32)]) -> String {
+    if touches.is_empty() {
+        return "none".into();
+    }
+    touches.iter().map(|(x, y)| format!("{x},{y}")).collect::<Vec<_>>().join(" ")
+}
+
+/// A cross centered on a finger, clipped to the frame.
+fn draw_cross(canvas: &mut Canvas, (x, y): (i32, i32)) {
+    const ARM: i32 = 40;
+    const THICK: i32 = 4;
+    let mut bar = |left: i32, top: i32, right: i32, bottom: i32| {
+        let (left, top) = (left.max(0) as u32, top.max(0) as u32);
+        let (right, bottom) = (right.max(0) as u32, bottom.max(0) as u32);
+        canvas.fill(Rect { x: left, y: top, width: right.saturating_sub(left), height: bottom.saturating_sub(top) }, ACCENT);
+    };
+    bar(x - ARM, y - THICK / 2, x + ARM + 1, y + THICK / 2);
+    bar(x - THICK / 2, y - ARM, x + THICK / 2, y + ARM + 1);
+}
+
+/// Draws the page, with a cross on each finger touching the screen.
+pub fn draw(canvas: &mut Canvas, width: u32, height: u32, status: &Status, touches: &[(i32, i32)]) {
     canvas.clear(BACKGROUND);
     let mut y = MARGIN;
     canvas.draw_text(MARGIN, y, TITLE_SCALE, "J2 PRIME", ACCENT);
@@ -55,6 +77,7 @@ pub fn draw(canvas: &mut Canvas, width: u32, height: u32, status: &Status) {
         ("USB", status.usb.clone()),
         ("WIFI", status.wifi.clone()),
         ("SSH", status.ssh.clone()),
+        ("TOUCH", touch_text(touches)),
     ];
     for (label, value) in rows {
         canvas.draw_text(MARGIN, y, ROW_SCALE, label, DIM);
@@ -72,6 +95,9 @@ pub fn draw(canvas: &mut Canvas, width: u32, height: u32, status: &Status) {
     for line in &status.log[skip..] {
         canvas.draw_text(MARGIN, y, LOG_SCALE, &fit(line, columns), FOREGROUND);
         y += LINE * LOG_SCALE;
+    }
+    for &touch in touches {
+        draw_cross(canvas, touch);
     }
 }
 
@@ -189,9 +215,18 @@ mod tests {
             ssh: "running".into(),
             log: (0..200).map(|n| format!("line {n} {}", "x".repeat(100))).collect(),
         };
-        draw(&mut canvas, format.width, format.height, &status);
+        // Fingers at the corners and past the edges are clipped, not a panic.
+        let touches = [(0, 0), (539, 959), (-50, 2000), (270, 480)];
+        draw(&mut canvas, format.width, format.height, &status, &touches);
         // Something other than the background was drawn.
         let first = canvas.pixels()[..4].to_vec();
         assert!(canvas.pixels().chunks_exact(4).any(|pixel| pixel != first.as_slice()));
+    }
+
+    #[test]
+    fn touch_text_lists_each_finger() {
+        assert_eq!(touch_text(&[]), "none");
+        assert_eq!(touch_text(&[(517, 933)]), "517,933");
+        assert_eq!(touch_text(&[(415, 428), (161, 565)]), "415,428 161,565");
     }
 }

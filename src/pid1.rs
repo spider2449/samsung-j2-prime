@@ -16,7 +16,7 @@ use crate::battery;
 use crate::charger;
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
-use crate::input::{self, Action, PowerKey, EVENT_LEN};
+use crate::input::{self, Action, PowerKey, Touch, EVENT_LEN};
 use crate::screen::{self, Status};
 use crate::shell::{self, Platform};
 use crate::storage;
@@ -181,6 +181,14 @@ const CHARGER_SCREEN_TIME: Duration = Duration::from_secs(15);
 const SYS_INPUT: &str = "/sys/class/input";
 const KEYPAD_NAME: &str = "mtk-kpd";
 const KEYPAD_DEVICE: &str = "/dev/keypad";
+/// Samsung's driver on I2C bus 3, with coordinates already in screen pixels.
+const TOUCH_NAME: &str = "sec_touchscreen";
+const TOUCH_DEVICE: &str = "/dev/touch";
+/// The A32's touch device was missing once early in a boot, so the search retries.
+const TOUCH_SEARCH: Duration = Duration::from_secs(10);
+/// The touch screen reports about 93 times a second. Redrawing that often would
+/// only load the CPU, so a moving finger redraws at most this often.
+const TOUCH_FRAME: Duration = Duration::from_millis(40);
 const SCREEN_LOG_LINES: usize = 40;
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
@@ -218,6 +226,8 @@ static SCREEN_ON: AtomicBool = AtomicBool::new(true);
 static SCREEN_ON_AT: AtomicU64 = AtomicU64::new(0);
 /// The thread that draws the page, woken when the screen turns on.
 static SCREEN_THREAD: OnceLock<thread::Thread> = OnceLock::new();
+/// Where each finger touches the screen now, for the status page.
+static TOUCHES: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
 
 /// Boots userspace. Never returns.
 pub fn run() -> ! {
@@ -310,6 +320,12 @@ pub fn run() -> ! {
     }
     if let Err(err) = thread::Builder::new().spawn(power_key) {
         log(&format!("power key thread failed: {err}"));
+    }
+    // Charger mode shows no status page, so it does not read touches.
+    if !charging_only {
+        if let Err(err) = thread::Builder::new().spawn(touch_service) {
+            log(&format!("touch thread failed: {err}"));
+        }
     }
     // On its own thread, because e2fsck and the Wi-Fi start take long and must not
     // hold up the rest.
@@ -501,6 +517,8 @@ fn run_status_screen() -> io::Result<()> {
     let mut canvas = Canvas::new(format);
     let _ = SCREEN_THREAD.set(thread::current());
     let mut frame = 0u32;
+    // Read every interval, not on each redraw for a touch, because it reads the log.
+    let mut status: Option<(Instant, Status)> = None;
     loop {
         heartbeat(Service::Screen);
         if FAULT == Some("stall") {
@@ -519,11 +537,29 @@ fn run_status_screen() -> io::Result<()> {
                 frame = frame.wrapping_add(1);
                 screen::draw_charging(&mut canvas, format.width, format.height, &read_charging(frame));
             } else {
-                screen::draw(&mut canvas, format.width, format.height, &read_status());
+                if status.as_ref().is_none_or(|(read_at, _)| read_at.elapsed() >= SCREEN_INTERVAL) {
+                    status = Some((Instant::now(), read_status()));
+                }
+                let touches = TOUCHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                if let Some((_, status)) = &status {
+                    screen::draw(&mut canvas, format.width, format.height, status, &touches);
+                }
             }
             framebuffer.present(canvas.pixels())?;
         }
-        thread::park_timeout(if charging_only { CHARGER_FRAME } else { SCREEN_INTERVAL });
+        if charging_only {
+            thread::park_timeout(CHARGER_FRAME);
+        } else {
+            // A touch during this pause wakes the next park at once, so the last
+            // position is always drawn.
+            thread::sleep(TOUCH_FRAME);
+            let next = match &status {
+                Some((read_at, _)) if SCREEN_ON.load(Ordering::Acquire) => SCREEN_INTERVAL.saturating_sub(read_at.elapsed()),
+                // Off, or nothing read yet: turning the screen on wakes this thread.
+                _ => SCREEN_INTERVAL,
+            };
+            thread::park_timeout(next);
+        }
     }
 }
 
@@ -642,6 +678,53 @@ fn run_power_key() -> io::Result<()> {
                 log(&format!("power off failed: {err}"));
             }
             None => {}
+        }
+    }
+}
+
+/// Reads the touch screen for the status page. A touch does not turn the screen
+/// on, because nothing turns it off again and a touch in a pocket would leave it lit.
+fn touch_service() {
+    if let Err(err) = run_touch() {
+        log(&format!("touch: stopped: {err}"));
+    }
+    *TOUCHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Vec::new();
+}
+
+fn run_touch() -> io::Result<()> {
+    let started = Instant::now();
+    let (major, minor) = loop {
+        match find_input_device(TOUCH_NAME) {
+            Ok(found) => break found,
+            Err(err) if started.elapsed() >= TOUCH_SEARCH => return Err(err),
+            Err(_) => thread::sleep(Duration::from_millis(500)),
+        }
+    };
+    make_device(TOUCH_DEVICE, S_IFCHR | 0o600, major, minor)?;
+    let mut device = File::open(TOUCH_DEVICE)?;
+    log(&format!("touch: ready after {} ms", started.elapsed().as_millis()));
+
+    let mut touch = Touch::default();
+    // The kernel returns whole events, as many as fit.
+    let mut buffer = [0u8; EVENT_LEN * 64];
+    loop {
+        let length = device.read(&mut buffer)?;
+        if length == 0 || length % EVENT_LEN != 0 {
+            return Err(io::Error::other(format!("read {length} bytes, not whole events")));
+        }
+        let mut latest = None;
+        for raw in buffer[..length].as_chunks::<EVENT_LEN>().0 {
+            if let Some(fingers) = touch.event(raw) {
+                latest = Some(fingers);
+            }
+        }
+        if let Some(fingers) = latest {
+            *TOUCHES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = fingers;
+            if SCREEN_ON.load(Ordering::Acquire) {
+                if let Some(screen) = SCREEN_THREAD.get() {
+                    screen.unpark();
+                }
+            }
         }
     }
 }

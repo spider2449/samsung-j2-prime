@@ -164,6 +164,36 @@ scripts/screenshot.ps1 -OutFile screen.png
 reads the framebuffer over the console, compressed with the stock `gzip` and encoded
 with `toybox base64`, which has no link of its own.
 
+## Touch screen
+
+The status page draws an orange cross under each finger, and its `TOUCH` row lists
+their positions, or `none`. The device is Samsung's `sec_touchscreen` on I2C bus 3,
+`event4` at boot, which the init opens as `/dev/touch`. The stock `getevent -lp`
+reports:
+
+| Axis | Range |
+|---|---|
+| `ABS_MT_POSITION_X` | 0 to 539 |
+| `ABS_MT_POSITION_Y` | 0 to 959 |
+| `ABS_MT_SLOT` | 0 to 1, so two fingers |
+| `ABS_MT_TRACKING_ID` | 0 to 65535 |
+
+The positions are already screen pixels. Unlike the A32's panel, which uses protocol
+A with `BTN_TOUCH`, this one reports multi-touch protocol B: one slot per finger, a
+tracking ID of -1 when a finger lifts, only the values that changed, and no
+`BTN_TOUCH`. A captured drag reported about 93 times a second. After `SYN_DROPPED`
+the init counts every finger as lifted, because it does not ask the kernel for each
+slot's state, so a finger that stayed down shows again only when it is put back.
+
+A moving finger redraws the page at most 25 times a second. The status values are
+still read every 2 seconds. A touch does not turn the screen on: nothing turns it off
+again yet, so a touch in a pocket would leave it lit.
+
+Tested by hand on 2026-11-29: the corners read close to `0,0` and `539,959`, the
+cross followed a dragged finger without visible lag, and two fingers showed two
+crosses. The init found the device at 0.88 s of uptime. The CPU cost of a long drag
+has not been measured.
+
 ## Power key
 
 The key is on the keypad input device `mtk-kpd`, which also reports Home and both
