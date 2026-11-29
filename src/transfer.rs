@@ -64,6 +64,16 @@ pub fn receive(path: &str, port: u16) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The tests run in parallel, and a free port can be handed out twice before
+    /// either test binds it. Then one test's client reaches the other's server and
+    /// its own server waits for good. So they take turns.
+    static PORTS: Mutex<()> = Mutex::new(());
+
+    fn one_at_a_time() -> MutexGuard<'static, ()> {
+        PORTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -87,6 +97,7 @@ mod tests {
 
     #[test]
     fn saves_what_it_receives() {
+        let _turn = one_at_a_time();
         let (path, port) = (temporary("receive"), free_port());
         let saved = path.clone();
         let server = thread::spawn(move || receive(&saved, port));
@@ -98,6 +109,7 @@ mod tests {
 
     #[test]
     fn refuses_an_existing_file() {
+        let _turn = one_at_a_time();
         let (path, port) = (temporary("existing"), free_port());
         std::fs::write(&path, b"keep").unwrap();
         let saved = path.clone();
