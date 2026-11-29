@@ -7,6 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 adb=phone-tools/platform-tools/adb.exe
+# Git Bash would otherwise turn the phone's paths into Windows paths.
+export MSYS_NO_PATHCONV=1
 dest=phone-tools/backup/android-capture
 
 "$adb" push scripts/android/capture.sh scripts/android/cam_dump.py /data/local/tmp/ >/dev/null

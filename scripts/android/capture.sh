@@ -76,7 +76,7 @@ snap() {
         echo "## $f"; cat $f
     done > $out/pcm.txt 2>&1
     state > $out/state.txt 2>&1
-    device_fds > $out/device-fds.txt 2>&1
+
     dmesg > $out/dmesg.txt 2>&1
     logcat -b all -d -t 2000 > $out/logcat.txt 2>&1
 }
@@ -99,18 +99,44 @@ case $stage in
             dumpsys $s > $out/dumpsys-$s.txt 2>&1
         done
         logcat -b all -d > $out/logcat-all.txt 2>&1
+        device_fds > $out/device-fds.txt 2>&1
         snap $out
         ;;
     snap)
         snap $out
         ;;
     cam)
-        snap $out
-        for f in isp_reg camera_info camio_reg; do cat /proc/driver/$f > $out/proc-$f.txt 2>&1; done
+        # Registers first, while the preview surely runs; the logs take longer.
         cp /data/local/tmp/cam_dump.py $TOP/cam_dump.py
         alp python3 /mnt/j2cap/cam_dump.py /mnt/j2cap/$name/regs-1.txt > $out/cam-dump.log 2>&1
         sleep 1
         alp python3 /mnt/j2cap/cam_dump.py /mnt/j2cap/$name/regs-2.txt >> $out/cam-dump.log 2>&1
+        date >> $out/cam-dump.log
+        for f in camera_info; do cat /proc/driver/$f > $out/proc-$f.txt 2>&1; done
+        snap $out
+        ;;
+    drivers)
+        # The stock userspace drivers and their data, before leaving Android: HAL
+        # modules, vendor files and configs, the libraries and daemons behind the
+        # camera, audio, GPS, FM and sensors, and what Android made at run time
+        # (calibration in /data/nvram, GPS files). /system is also readable from the
+        # Rust init, but /data is encrypted under Android and lost when it leaves.
+        cd /
+        ls system/lib | grep -iE "cam|isp|imageio|featureio|3a|sensor|audio|tinyalsa|alsa|gps|mnl|agps|fm|nvram|ion|m4u|jpeg|dpframework|mtk|exif|drvb|blisrc|speech|bessound|vcodec|mhal" \
+            | sed 's|^|system/lib/|' > $out/system-libs.txt
+        for f in system/bin/mediaserver system/bin/ccci_fsd system/bin/ccci_mdinit system/bin/nvram_daemon \
+                 system/bin/nvram_agent_binder system/bin/mtk_agpsd system/bin/wifi2agps system/xbin/mnld \
+                 system/bin/audiocmdservice_atci; do
+            [ -e $f ] && echo $f
+        done >> $out/system-libs.txt
+        /data/adb/magisk/busybox tar czf $out/system-drivers.tar.gz system/lib/hw system/vendor system/etc $(cat $out/system-libs.txt) 2> $out/system-tar.log
+        /data/adb/magisk/busybox tar czf $out/data-runtime.tar.gz data/nvram data/misc/gps data/misc/sensor data/misc/audio nvdata 2> $out/data-tar.log
+        echo 0 > /proc/sys/kernel/kptr_restrict
+        cat /proc/kallsyms > $out/kallsyms.txt
+        [ -e /proc/config.gz ] && cp /proc/config.gz $out/config.gz
+        cat /proc/version > $out/version.txt
+        ls -lR system/lib/hw system/vendor > $out/listing.txt 2>&1
+        ls -l $out
         ;;
     trace-start)
         process=${3:?process}
