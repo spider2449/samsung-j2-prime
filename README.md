@@ -229,10 +229,15 @@ J2_EMPTY_PERCENT=100 scripts/build-image.sh   # any battery counts as empty
 
 Tested on 2026-11-29: the normal image logged
 `power: 94% Charging, health Good, 4201 mV, -407 mA, 27.2 C, charger attached` at
-5.9 s. The current was -407 mA during the Wi-Fi start with `Charging` status, and
-+61 mA idle in charger mode at 96%, so the sign seems to be into the battery, but
-that is not confirmed. The power off on an empty battery is only unit tested so
-far; the power off call itself is the one the power key uses.
+5.9 s. The sign of the current is the battery's: +61 mA idle in charger mode at
+96%, -260 mA on battery. During the Wi-Fi start on USB it read -407 mA with status
+`Charging`, so the phone then draws more than USB gives.
+
+| Test | Result |
+|---|---|
+| `J2_EMPTY_PERCENT=100`, USB attached | No power off, as intended |
+| The same image, USB unplugged | Logged `94% Discharging ... charger removed` at 305.9 s, then `battery empty, powering off` at 365.9 s, and powered off. Both lines were in `/data/j2/log/init.log` afterwards |
+| USB plugged in again, power key held | Charger mode, then `leaving charger mode, restarting`, then a normal boot |
 
 ## Wi-Fi
 
