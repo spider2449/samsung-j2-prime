@@ -3,6 +3,7 @@
 //! and status text, and returns requests, so it runs on the host in unit tests.
 
 use crate::display::{Canvas, Rect, Rgb, ACCENT, BACKGROUND, FOREGROUND};
+use crate::photo;
 use crate::screen::{self, Status};
 use crate::wifi::{self, Credentials, Network};
 
@@ -38,6 +39,9 @@ const KEY_TOP: u32 = 500;
 const KEY_HEIGHT: u32 = 88;
 const PASSPHRASE_BOX: Rect = Rect { x: MARGIN, y: 160, width: WIDTH - MARGIN * 2, height: 220 };
 const KEYBOARD_MESSAGE_Y: u32 = 410;
+/// Where the camera page shows its photo, between the message and the buttons: a 3:4
+/// portrait photo fills it.
+const PHOTO_AREA: Rect = Rect { x: 0, y: 124, width: WIDTH, height: 720 };
 
 const PASSPHRASE_LIMIT: usize = 63;
 
@@ -55,6 +59,12 @@ pub enum Request {
     Forget,
     /// Turns the BLE scan on or off, and keeps that choice.
     Bluetooth(bool),
+    /// Takes a photo with the named camera, "rear" or "front".
+    Photo(&'static str),
+    /// Shows live video from the named camera on the camera page, in place of
+    /// any live video already shown.
+    Live(&'static str),
+    StopLive,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -86,6 +96,7 @@ enum Page {
     Networks,
     Keyboard,
     Bluetooth,
+    Camera,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -112,6 +123,9 @@ enum Press {
     OpenBluetooth,
     BluetoothOn,
     BluetoothOff,
+    OpenCamera,
+    Photo(&'static str),
+    ToggleLive,
 }
 
 struct Button {
@@ -157,6 +171,10 @@ pub struct Ui {
     typed: String,
     show_typed: bool,
     layer: Layer,
+    /// The last photo or live frame, already sized for the camera page.
+    photo: Option<photo::Rgb>,
+    /// The camera showing live video, if any.
+    live: Option<&'static str>,
 }
 
 impl Default for Ui {
@@ -172,6 +190,8 @@ impl Default for Ui {
             typed: String::new(),
             show_typed: false,
             layer: Layer::Lower,
+            photo: None,
+            live: None,
         }
     }
 }
@@ -185,6 +205,25 @@ impl Ui {
         self.message = message;
     }
 
+    /// Shows a photo on the camera page, made smaller to fit it.
+    pub fn set_photo(&mut self, image: &photo::Rgb) {
+        self.photo = Some(photo::fit(image, PHOTO_AREA.width as usize, PHOTO_AREA.height as usize));
+    }
+
+    /// Shows a live frame, unless live video has stopped since it was taken.
+    pub fn show_live(&mut self, image: &photo::Rgb) {
+        if self.live.is_some() {
+            self.set_photo(image);
+        }
+    }
+
+    /// Live video stopped on its own, for example at its time limit or when the
+    /// camera was busy. The last frame stays.
+    pub fn live_ended(&mut self, message: String) {
+        self.live = None;
+        self.message = message;
+    }
+
     /// Back to the home page, without anything typed. Used when the screen turns off,
     /// so that a passphrase does not stay on the panel.
     pub fn reset(&mut self) {
@@ -192,6 +231,9 @@ impl Ui {
         self.pressed = None;
         self.finger_down = false;
         self.message.clear();
+        // A photo should not wait on a dark screen for the next person to wake it.
+        self.photo = None;
+        self.live = None;
         self.clear_typed();
     }
 
@@ -235,6 +277,11 @@ impl Ui {
         // later, which is how a result from another page reaches the screen.
         let page = self.page;
         let request = self.apply(press);
+        // Live video only runs while its page shows.
+        if page == Page::Camera && self.page != Page::Camera && self.live.take().is_some() {
+            self.message.clear();
+            return Some(Request::StopLive);
+        }
         if self.page != page && request.is_none() {
             self.message.clear();
         }
@@ -250,6 +297,30 @@ impl Ui {
             }
             Press::OpenPower => self.page = Page::Power,
             Press::OpenBluetooth => self.page = Page::Bluetooth,
+            Press::OpenCamera => self.page = Page::Camera,
+            // During live video, REAR and FRONT switch cameras instead.
+            Press::Photo(camera) if self.live.is_some() => {
+                if self.live != Some(camera) {
+                    self.live = Some(camera);
+                    self.photo = None;
+                    self.message = format!("Live: {camera}");
+                    return Some(Request::Live(camera));
+                }
+            }
+            Press::Photo(camera) => {
+                self.message = "Taking a photo...".to_string();
+                return Some(Request::Photo(camera));
+            }
+            Press::ToggleLive => {
+                if self.live.take().is_some() {
+                    self.message = "Live video stopped".to_string();
+                    return Some(Request::StopLive);
+                }
+                self.live = Some("rear");
+                self.photo = None;
+                self.message = "Live: rear".to_string();
+                return Some(Request::Live("rear"));
+            }
             Press::BluetoothOn => {
                 self.message = "Turning on...".to_string();
                 return Some(Request::Bluetooth(true));
@@ -335,12 +406,26 @@ impl Ui {
     fn buttons(&self) -> Vec<Button> {
         match self.page {
             Page::Home => vec![
-                Button::new(split(BOTTOM_ROW, 3, 0), "WI-FI", Press::OpenNetworks),
-                // Smaller, because nine letters at the normal size are wider than a third of
-                // the screen.
-                Button { scale: TEXT_SMALL, ..Button::new(split(BOTTOM_ROW, 3, 1), "BLUETOOTH", Press::OpenBluetooth) },
-                Button::new(split(BOTTOM_ROW, 3, 2), "POWER", Press::OpenPower),
+                Button::new(split(BOTTOM_ROW, 4, 0), "WI-FI", Press::OpenNetworks),
+                // Smaller, because nine letters at the normal size are wider than a
+                // quarter of the screen.
+                Button { scale: TEXT_SMALL, ..Button::new(split(BOTTOM_ROW, 4, 1), "BLUETOOTH", Press::OpenBluetooth) },
+                Button::new(split(BOTTOM_ROW, 4, 2), "CAMERA", Press::OpenCamera),
+                Button::new(split(BOTTOM_ROW, 4, 3), "POWER", Press::OpenPower),
             ],
+            Page::Camera => {
+                let mut live = Button::new(split(BOTTOM_ROW, 4, 2), "LIVE", Press::ToggleLive);
+                if self.live.is_some() {
+                    live.label = "STOP".to_string();
+                    live.color = DANGER;
+                }
+                vec![
+                    Button::new(split(BOTTOM_ROW, 4, 0), "REAR", Press::Photo("rear")),
+                    Button::new(split(BOTTOM_ROW, 4, 1), "FRONT", Press::Photo("front")),
+                    live,
+                    Button::new(split(BOTTOM_ROW, 4, 3), "BACK", Press::Home),
+                ]
+            }
             Page::Power => vec![
                 Button::new(FIRST_ACTION, "RESTART", Press::AskRestart),
                 Button::new(SECOND_ACTION, "POWER OFF", Press::AskPowerOff).danger(),
@@ -462,6 +547,7 @@ impl Ui {
             Page::Networks => title(canvas, "WI-FI"),
             Page::Keyboard => self.render_keyboard_top(canvas),
             Page::Bluetooth => render_bluetooth(canvas, status),
+            Page::Camera => self.render_camera(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -471,6 +557,29 @@ impl Ui {
         if !self.message.is_empty() && self.page != Page::Home {
             let y = if self.page == Page::Keyboard { KEYBOARD_MESSAGE_Y } else { MESSAGE_Y };
             canvas.draw_text(MARGIN, y, TEXT_SMALL, &fit(&self.message, WIDTH - 2 * MARGIN, TEXT_SMALL), ACCENT);
+        }
+    }
+
+    fn render_camera(&self, canvas: &mut Canvas) {
+        title(canvas, "CAMERA");
+        match &self.photo {
+            Some(image) => {
+                let (width, height) = (image.width as u32, image.height as u32);
+                let x = PHOTO_AREA.x + PHOTO_AREA.width.saturating_sub(width) / 2;
+                let y = PHOTO_AREA.y + PHOTO_AREA.height.saturating_sub(height) / 2;
+                canvas.draw_rgb(x, y, width, height, &image.data);
+            }
+            None if self.live.is_some() => {
+                canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Starting the camera...", FOREGROUND);
+            }
+            None => {
+                canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Tap REAR or FRONT", FOREGROUND);
+                canvas.draw_text(MARGIN, 240, TEXT_MEDIUM, "to take a photo, or", FOREGROUND);
+                canvas.draw_text(MARGIN, 280, TEXT_MEDIUM, "LIVE for video.", FOREGROUND);
+                canvas.draw_text(MARGIN, 340, TEXT_SMALL, "Nothing is saved, and the", MUTED);
+                canvas.draw_text(MARGIN, 366, TEXT_SMALL, "image is cleared when the", MUTED);
+                canvas.draw_text(MARGIN, 392, TEXT_SMALL, "screen turns off.", MUTED);
+            }
         }
     }
 
@@ -684,8 +793,8 @@ mod tests {
         assert_eq!(ui.press_at((4, (NETWORK_ROW_TOP + 5) as i32)), None);
 
         let ui = Ui::default();
-        for index in 0..2 {
-            let left = split(BOTTOM_ROW, 3, index);
+        for index in 0..3 {
+            let left = split(BOTTOM_ROW, 4, index);
             let gap = left.x + left.width + BUTTON_GAP / 2;
             assert_eq!(ui.press_at((gap as i32, (BOTTOM_ROW.y + 5) as i32)), None);
         }
@@ -775,6 +884,7 @@ mod tests {
             (Page::ConfirmForget, Layer::Lower),
             (Page::Networks, Layer::Lower),
             (Page::Bluetooth, Layer::Lower),
+            (Page::Camera, Layer::Lower),
         ];
         pages.extend([Layer::Lower, Layer::Upper, Layer::Symbols, Layer::MoreSymbols].map(|layer| (Page::Keyboard, layer)));
         for (page, layer) in pages {
@@ -808,6 +918,7 @@ mod tests {
             Page::Networks,
             Page::Keyboard,
             Page::Bluetooth,
+            Page::Camera,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -830,13 +941,81 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera] {
             ui.page = page;
             for button in ui.buttons() {
                 let width = button.label.chars().count() as u32 * CHAR_WIDTH * button.scale;
                 assert!(width <= button.area.width, "{page:?}: {:?}", button.label);
             }
         }
+    }
+
+    #[test]
+    fn camera_page_takes_photos_and_forgets_them() {
+        use crate::display::tests::j2_format;
+        let mut ui = Ui::default();
+        assert!(tap_button(&mut ui, Press::OpenCamera).is_none());
+        assert_eq!(ui.page, Page::Camera);
+        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo("rear"))));
+        assert_eq!(ui.message, "Taking a photo...");
+        assert!(matches!(tap_button(&mut ui, Press::Photo("front")), Some(Request::Photo("front"))));
+        // The size of a rear photo.
+        ui.set_photo(&photo::Rgb { width: 1228, height: 1632, data: vec![128; 1228 * 1632 * 3] });
+        let shown = ui.photo.as_ref().map(|image| (image.width, image.height));
+        assert_eq!(shown, Some((540, 717)));
+        let mut canvas = Canvas::new(j2_format());
+        ui.render(&mut canvas, &Status::default());
+        // Under the message line and above the buttons.
+        assert!(PHOTO_AREA.y > MESSAGE_Y + CHAR_HEIGHT * TEXT_SMALL && !PHOTO_AREA.overlaps(BOTTOM_ROW));
+        ui.reset();
+        assert!(ui.photo.is_none());
+        assert_eq!(ui.page, Page::Home);
+    }
+
+    #[test]
+    fn camera_page_shows_live_video_until_stopped_or_left() {
+        use crate::display::tests::j2_format;
+        // The size of a rear live frame.
+        let frame = photo::Rgb { width: 614, height: 816, data: vec![90; 614 * 816 * 3] };
+        let mut ui = Ui { page: Page::Camera, ..Ui::default() };
+        assert!(matches!(tap_button(&mut ui, Press::ToggleLive), Some(Request::Live("rear"))));
+        assert_eq!(ui.live, Some("rear"));
+        let mut canvas = Canvas::new(j2_format());
+        ui.render(&mut canvas, &Status::default());
+        ui.show_live(&frame);
+        assert_eq!(ui.photo.as_ref().map(|image| (image.width, image.height)), Some((540, 717)));
+        ui.render(&mut canvas, &Status::default());
+
+        // REAR and FRONT switch cameras, and the same camera again does nothing.
+        assert!(matches!(tap_button(&mut ui, Press::Photo("front")), Some(Request::Live("front"))));
+        assert!(ui.photo.is_none(), "a frame from the other camera must not stay");
+        assert!(tap_button(&mut ui, Press::Photo("front")).is_none());
+        assert!(matches!(tap_button(&mut ui, Press::ToggleLive), Some(Request::StopLive)));
+        assert_eq!(ui.live, None);
+        // A frame sent before the stop arrives after it and is not shown.
+        ui.show_live(&frame);
+        assert!(ui.photo.is_none());
+        // Stopped, REAR takes a photo again.
+        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo("rear"))));
+
+        // Leaving the page stops it.
+        tap_button(&mut ui, Press::ToggleLive);
+        assert!(matches!(tap_button(&mut ui, Press::Home), Some(Request::StopLive)));
+        assert_eq!((ui.page, ui.live), (Page::Home, None));
+
+        // Stopping on its own leaves the last frame and says why.
+        ui.page = Page::Camera;
+        tap_button(&mut ui, Press::ToggleLive);
+        ui.show_live(&frame);
+        ui.live_ended("Live video ended after 3 min".to_string());
+        assert_eq!(ui.live, None);
+        assert!(ui.photo.is_some());
+        assert!(tap_button(&mut ui, Press::Home).is_none());
+
+        tap_button(&mut ui, Press::OpenCamera);
+        tap_button(&mut ui, Press::ToggleLive);
+        ui.reset();
+        assert_eq!(ui.live, None);
     }
 
     #[test]

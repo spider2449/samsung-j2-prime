@@ -265,7 +265,6 @@ fn remember_exposure(camera: &Camera, exposure: Exposure) {
 pub struct Photo {
     pub jpeg: Vec<u8>,
     /// The developed image the JPEG was made from, for the panel.
-    #[allow(dead_code)]
     pub image: photo::Rgb,
     pub width: usize,
     pub height: usize,

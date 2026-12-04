@@ -686,6 +686,23 @@ as the photos. Rear: 10.7 fps, 123 KB frames at 8x gain in a dim room, per frame
 ms copy, 56 ms develop, 44 ms encode, 2 ms send. Front: 17.6 fps, 26 KB frames, 18,
 34, 26 and 0 ms. Developing on the camera thread is what limits the rate.
 
+### Camera page on the panel
+
+Ported from amazing-a32-os 8594d69 (the panel part) and 70e8a34. The home page has
+a fourth button, CAMERA. On its page REAR and FRONT take a photo and show it shrunk
+to 540x717 (nothing is saved; the image is cleared when the screen turns off),
+and LIVE shows rear video, turning into a red STOP. During video REAR and FRONT
+switch cameras. STOP, BACK, the screen turning off or 3 minutes end it; frames keep
+the screen on until then. The video thread keeps only the newest frame for the
+panel, so a slow panel skips frames instead of falling behind. Photos, panel video
+and web video share the camera: whichever asks second gets "the camera is busy".
+
+Tested from flash on 2026-12-05 by `ui tap` with screenshots and by hand: a rear
+photo in 6.6 s (autofocus included), live rear, front, then rear again. The panel
+draws fewer frames than the camera gives: rear 5.3 fps from the camera, 3.4 drawn;
+front 17.6 and 7.4. Shrinking each frame and converting it pixel by pixel on the
+screen thread is what limits it, and it also slows the rear camera thread.
+
 Debug commands: `camera probe rear|front [PIN]` sets each list index and opens it,
 sampling the clocks, pins and supplies through the open; `camera mclk rear|front`
 turns one MCLK on and counts changes on its pad; `camera peek` and `camera poke`

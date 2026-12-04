@@ -359,8 +359,6 @@ fn workers(rows: usize) -> usize {
 
 /// Shrinks an image to fit inside `max_width` x `max_height`, keeping its shape,
 /// by averaging the source pixels behind each output pixel. Never enlarges.
-// For the panel's camera page, which is not ported yet.
-#[allow(dead_code)]
 pub fn fit(image: &Rgb, max_width: usize, max_height: usize) -> Rgb {
     let scale = (max_width as f32 / image.width as f32).min(max_height as f32 / image.height as f32).min(1.0);
     let width = ((image.width as f32 * scale) as usize).max(1);
