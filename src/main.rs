@@ -26,6 +26,8 @@ mod display;
 mod fb;
 #[cfg(any(target_os = "linux", test))]
 mod input;
+#[cfg(any(target_os = "linux", test))]
+mod level;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]

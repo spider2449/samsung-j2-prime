@@ -204,6 +204,13 @@ const TOUCH_SEARCH: Duration = Duration::from_secs(10);
 /// The touch screen reports about 93 times a second. Redrawing that often would
 /// only load the CPU, so a moving finger, or live video, redraws at most this often.
 const TOUCH_FRAME: Duration = Duration::from_millis(40);
+/// The accelerometer, for the level page. See src/level.rs.
+const ACCEL_NAME: &str = "accelerometer_sensor";
+const ACCEL_RAW: &str = "/sys/class/sensors/accelerometer_sensor/raw_data";
+/// The driver takes its reading interval in nanoseconds, and at 66 ms also sets the
+/// chip's filter to 20 Hz. Reading `raw_data` while enabled returns the last value.
+const ACCEL_DELAY_NS: &str = "66000000";
+const ACCEL_INTERVAL: Duration = Duration::from_millis(66);
 /// The screen turns off this long after the last touch, as on the A32, so that the
 /// backlight does not stay on for a whole session.
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -735,6 +742,9 @@ enum PanelInput {
     /// What the console's shell wrote, and that it ended.
     TerminalOutput(Vec<u8>),
     TerminalEnded,
+    /// An accelerometer reading for the level page, or that reading failed and why.
+    Acceleration(crate::level::Reading),
+    LevelEnded(String),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -790,6 +800,70 @@ fn console_request(shell: &mut Option<ConsoleShell>, panel: &mut Ui, request: Re
 /// Live video on the panel ends after this long; LIVE starts it again. Frames keep
 /// the screen on, so this is also how long it stays on without a touch.
 const PANEL_LIVE_LIMIT: Duration = Duration::from_secs(3 * 60);
+
+/// Reads the accelerometer for the level page. The sensor is on only while this runs.
+struct LevelReader {
+    stop: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl LevelReader {
+    fn start() -> io::Result<Self> {
+        let input = find_input_dir(ACCEL_NAME)?;
+        fs::write(input.join("poll_delay"), ACCEL_DELAY_NS)?;
+        fs::write(input.join("enable"), "1")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let spawned = thread::Builder::new().spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                let reading = fs::read_to_string(ACCEL_RAW).and_then(|text| {
+                    crate::level::Reading::parse(&text).ok_or_else(|| io::Error::other(format!("bad reading: {}", text.trim())))
+                });
+                match reading {
+                    Ok(reading) => send_to_panel(PanelInput::Acceleration(reading)),
+                    Err(err) => {
+                        log(&format!("level: accelerometer failed: {err}"));
+                        send_to_panel(PanelInput::LevelEnded(format!("Sensor failed: {err}")));
+                        break;
+                    }
+                }
+                thread::sleep(ACCEL_INTERVAL);
+            }
+            if let Err(err) = fs::write(input.join("enable"), "0") {
+                log(&format!("level: accelerometer off failed: {err}"));
+            }
+        });
+        match spawned {
+            Ok(thread) => Ok(LevelReader { stop, thread }),
+            Err(err) => {
+                let _ = fs::write(find_input_dir(ACCEL_NAME)?.join("enable"), "0");
+                Err(err)
+            }
+        }
+    }
+
+    /// Stops reading and waits for the sensor to be off, at most one interval.
+    fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.thread.join();
+    }
+}
+
+/// Starts or stops the level's reader.
+fn level_request(reader: &mut Option<LevelReader>, panel: &mut Ui, on: bool) {
+    if let Some(running) = reader.take() {
+        running.stop();
+    }
+    if on {
+        match LevelReader::start() {
+            Ok(running) => *reader = Some(running),
+            Err(err) => {
+                log(&format!("level: accelerometer failed: {err}"));
+                panel.level_ended(format!("Sensor failed: {err}"));
+            }
+        }
+    }
+}
 
 /// Live video on the camera page. Its thread leaves only the newest frame in
 /// `frame`, so a slow panel skips frames instead of falling behind.
@@ -1189,6 +1263,7 @@ fn run_status_screen() -> io::Result<()> {
     let mut live: Option<LiveView> = None;
     let mut live_count = 0u32;
     let mut shell: Option<ConsoleShell> = None;
+    let mut level: Option<LevelReader> = None;
     // Read every interval, not on each redraw for a touch, because it reads the log.
     let mut status: Option<(Instant, Status)> = None;
     let mut last_use = Instant::now();
@@ -1228,6 +1303,10 @@ fn run_status_screen() -> io::Result<()> {
                                 live_request(&mut live, &mut live_count, &mut panel, request);
                                 continue;
                             }
+                            if let Request::Level(on) = request {
+                                level_request(&mut level, &mut panel, on);
+                                continue;
+                            }
                             if matches!(request, Request::TerminalSize { .. } | Request::TerminalInput(_)) {
                                 console_request(&mut shell, &mut panel, request);
                                 continue;
@@ -1261,6 +1340,19 @@ fn run_status_screen() -> io::Result<()> {
                             panel.terminal_note(&format!("[the shell ended: {status}; type to start a new one]"));
                         }
                     }
+                    // Watching the level, like watching live video, keeps the screen on.
+                    PanelInput::Acceleration(reading) => {
+                        if level.is_some() {
+                            last_use = Instant::now();
+                            panel.set_reading(reading);
+                        }
+                    }
+                    PanelInput::LevelEnded(message) => {
+                        if let Some(ended) = level.take() {
+                            ended.stop();
+                            panel.level_ended(message);
+                        }
+                    }
                     // Frames from a view already stopped or replaced are dropped.
                     PanelInput::LiveFrame(number) => {
                         let Some(view) = live.as_mut().filter(|view| view.number == number) else { continue };
@@ -1292,6 +1384,7 @@ fn run_status_screen() -> io::Result<()> {
                 // Nothing typed stays on the panel, and live video stops.
                 panel.reset();
                 live_request(&mut live, &mut live_count, &mut panel, Request::StopLive);
+                level_request(&mut level, &mut panel, false);
             }
             was_on = SCREEN_ON.load(Ordering::Acquire);
         }
@@ -1370,7 +1463,7 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                 Err(err) => say(format!("Photo failed: {err}")),
             },
             // Handled by the panel loop, which owns the shell; never sent here.
-            Request::TerminalSize { .. } | Request::TerminalInput(_) => {}
+            Request::TerminalSize { .. } | Request::TerminalInput(_) | Request::Level(_) => {}
             Request::Bluetooth(on) => match KernelPlatform.bluetooth(Some(on)) {
                 Ok(report) => say(report.lines().next().unwrap_or_default().to_string()),
                 Err(err) => say(format!("Bluetooth failed: {err}")),
@@ -1558,6 +1651,18 @@ fn find_input_device(wanted: &str) -> io::Result<(u32, u32)> {
             if let Ok(dev) = fs::read_to_string(path.join("dev")) {
                 return usb::parse_dev(&dev).ok_or_else(|| io::Error::other(format!("bad device number: {dev}")));
             }
+        }
+    }
+    Err(io::Error::other(format!("{wanted} not found")))
+}
+
+/// The sysfs directory of the input device with this name, such as
+/// `/sys/class/input/input4`, where its driver's settings are.
+fn find_input_dir(wanted: &str) -> io::Result<std::path::PathBuf> {
+    for entry in fs::read_dir(SYS_INPUT)? {
+        let path = entry?.path();
+        if fs::read_to_string(path.join("name")).is_ok_and(|name| name.trim() == wanted) {
+            return Ok(path);
         }
     }
     Err(io::Error::other(format!("{wanted} not found")))

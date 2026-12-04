@@ -156,8 +156,8 @@ The screen is a touch panel drawn by the init, adapted from amazing-a32-os
 (`src/ui.rs`) and laid out for 540x960. The home page is the status page: uptime,
 battery, whether `/data` is mounted, the USB state, the address, the saved network's
 name, SSH, and the newest lines of the init's log, read every 2 seconds. Below them,
-WI-FI, BLE, CAMERA, CONSOLE and POWER open the other pages, in small letters so that
-five fit:
+in two rows of three (six to a row do not fit CONSOLE), WI-FI, BLE, CAMERA,
+CONSOLE, LEVEL and POWER open the other pages:
 
 - WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
   Choosing one opens a keyboard for its passphrase, which shows only its last
@@ -169,6 +169,7 @@ five fit:
   amazing-a32-os at d617ab7.
 - CAMERA takes photos and shows live video; see "Camera page on the panel".
 - CONSOLE is a terminal with Alpine's shell; see "Console page" below.
+- LEVEL is a spirit level from the accelerometer; see "Level".
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
 
 Restarting, powering off and forgetting each ask first, with the confirming button
@@ -779,6 +780,32 @@ reads do not match the kernel's `/proc/clkmgr/mux_test`, and writes are ignored.
 With debugfs mounted, `echo 'file kd_camera_hw.c +p' >
 /sys/kernel/debug/dynamic_debug/control` logs the power sequence.
 
+## Level
+
+The phone has no gyroscope: stock Android listed only the BMA254 accelerometer and
+the proximity sensor (`dumpsys sensorservice` in the hardware capture), and the
+`gyro` I2C entry has no chip. The LEVEL page (`src/level.rs`, not from the A32)
+turns the accelerometer into a spirit level. Lying flat, nearer flat than upright,
+it shows a round level with how far the right (X) and top (Y) edges are raised
+and the tilt in all. Standing on an edge, it shows a tube along whichever screen
+edge is nearest level, with that edge's angle and how far the screen leans back.
+The bubble goes to the raised side, reaches the edge at 10 degrees and turns
+green within 0.5. ZERO takes the angles shown as zero, for a surface or a case
+that is not square, until CLEAR; the zero is of one kind, flat or upright.
+
+Samsung's `bma2x2` driver (from the J2's kernel source, `drivers/sensors/bma2x2.c`)
+sets the chip to +/-4 g, 512 counts a g, and turns its axes into Android's: x to
+the screen's right, y to its top, z out of its face, each the part of gravity
+pointing up. `/sys/class/sensors/accelerometer_sensor/raw_data` gives `x,y,z` less
+the factory calibration (`calibration` reads `-2 0 0`). The page writes
+`66000000` (nanoseconds, which also sets the chip's filter to 20 Hz) to
+`poll_delay` and `1` to `enable` of the `accelerometer_sensor` input device, reads
+`raw_data` every 66 ms on its own thread, and writes `enable` `0` when the page
+closes or the screen turns off. With `enable` at 0, `raw_data` still works but wakes
+the chip and waits 20 ms each time. Readings keep the screen on, as live video
+does. Read on the phone propped on a desk, with `enable` on: `-24,439,247`, varying
+by 1 or 2 counts (0.2 degree).
+
 ## Hardware not yet used
 
 Found on 2026-11-29 from the running init, read-only (`/sys`, `/proc`, the device
@@ -793,7 +820,7 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | ISP, sensor interface, MIPI | `camera-isp` (244), ION (10:62), M4U, `MTK_SMI` (245) | Device tree `ispsys`: 0x15004000+0x9000, 0x1500d000, 0x15000000+0x10000, 0x10215000+0x3000, 0x10211000 |
 | Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | |
 | Audio | ALSA card `mt-snd-card`, 23 PCM devices | Speaker, microphone, headset; `ACCDET` reports the jack |
-| Accelerometer, Bosch BMA254 | input `accelerometer_sensor`, I2C 22-0018 | |
+| Accelerometer, Bosch BMA254 | input `accelerometer_sensor`, I2C 22-0018 | Used by the level page (see Level) |
 | Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | No light sensor was found |
 | Vibrator | `timed_output/vibrator` (`sec_vib`) | |
 | Keys | `mtk-kpd`, `gpio_keys` | |

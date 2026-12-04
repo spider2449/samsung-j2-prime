@@ -3,6 +3,7 @@
 //! and status text, and returns requests, so it runs on the host in unit tests.
 
 use crate::display::{Canvas, Rect, Rgb, ACCENT, BACKGROUND, FOREGROUND};
+use crate::level::{self, Level, Reading};
 use crate::photo;
 use crate::screen::{self, Status};
 use crate::terminal::{key_bytes, Terminal};
@@ -13,6 +14,8 @@ const PRESSED: Rgb = Rgb(240, 150, 60);
 const MUTED: Rgb = Rgb(150, 165, 180);
 const DANGER: Rgb = Rgb(170, 50, 50);
 const PANEL: Rgb = Rgb(28, 38, 54);
+/// The level's bubble when within LEVEL_CLOSE of level.
+const LEVEL_GREEN: Rgb = Rgb(80, 200, 120);
 
 const TEXT_LARGE: u32 = 5;
 const TEXT_MEDIUM: u32 = 3;
@@ -26,6 +29,8 @@ pub const HEIGHT: u32 = 960;
 // Buttons leave space around them, so that a finger on the space presses nothing.
 const BUTTON_GAP: u32 = 8;
 const BOTTOM_ROW: Rect = Rect { x: MARGIN, y: HEIGHT - MARGIN - 74, width: WIDTH - MARGIN * 2, height: 74 };
+/// The home page has six buttons, in two rows: six to a row do not fit CONSOLE.
+const HOME_UPPER_ROW: Rect = Rect { y: BOTTOM_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
 const FIRST_ACTION: Rect = Rect { x: 60, y: 220, width: WIDTH - 120, height: 96 };
 const SECOND_ACTION: Rect = Rect { x: 60, y: 360, width: WIDTH - 120, height: 96 };
 // Below both of the above, so that a double tap on one cannot press this.
@@ -45,6 +50,16 @@ const KEYBOARD_MESSAGE_Y: u32 = 410;
 /// Where the camera page shows its photo, between the message and the buttons: a 3:4
 /// portrait photo fills it.
 const PHOTO_AREA: Rect = Rect { x: 0, y: 124, width: WIDTH, height: 720 };
+/// The level page: a round level lying flat, a tube standing up, both reaching their
+/// ends at LEVEL_RANGE degrees, and the angles under them.
+const LEVEL_CENTER: (u32, u32) = (WIDTH / 2, 400);
+const LEVEL_RADIUS: u32 = 220;
+const BUBBLE_RADIUS: u32 = 34;
+const LEVEL_RANGE: f32 = 10.0;
+const LEVEL_CLOSE: f32 = 0.5;
+const TUBE_WIDTH: u32 = 84;
+const TUBE_LENGTH: u32 = 480;
+const LEVEL_TEXT_Y: u32 = 660;
 
 const PASSPHRASE_LIMIT: usize = 63;
 /// The console page: the title with two buttons beside it, the terminal, and a
@@ -86,6 +101,8 @@ pub enum Request {
     TerminalSize { columns: usize, rows: usize },
     /// What was typed on the console page, for the shell.
     TerminalInput(Vec<u8>),
+    /// Starts or stops reading the accelerometer, for the level page.
+    Level(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -117,6 +134,7 @@ enum Page {
     Bluetooth,
     Camera,
     Console,
+    Level,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -156,6 +174,9 @@ enum Press {
     Tab,
     Enter,
     Arrow(u8),
+    OpenLevel,
+    /// Takes the level shown now as zero, or forgets the zero taken.
+    ZeroLevel,
 }
 
 struct Button {
@@ -213,6 +234,10 @@ pub struct Ui {
     control: bool,
     console_scroll: usize,
     drag: Option<(i32, usize)>,
+    /// The level page: the smoothed accelerometer reading, none until one arrives,
+    /// and the level taken as zero. The zero lasts until it is cleared.
+    reading: Option<Reading>,
+    zero: Option<Level>,
 }
 
 impl Default for Ui {
@@ -235,6 +260,8 @@ impl Default for Ui {
             control: false,
             console_scroll: 0,
             drag: None,
+            reading: None,
+            zero: None,
         }
     }
 }
@@ -246,6 +273,27 @@ fn terminal_rows(keys: bool) -> usize {
 }
 
 impl Ui {
+    /// A new accelerometer reading, for the level page.
+    pub fn set_reading(&mut self, reading: Reading) {
+        // One sent just before the page closed.
+        if self.page != Page::Level {
+            return;
+        }
+        self.reading = Some(self.reading.map_or(reading, |old| old.smooth(reading)));
+    }
+
+    /// The reader stopped: the level shows why until the page is opened again.
+    pub fn level_ended(&mut self, message: String) {
+        if self.page == Page::Level {
+            self.message = message;
+        }
+        self.reading = None;
+    }
+
+    fn level(&self) -> Option<Level> {
+        self.reading.map(|reading| Level::of(reading).less(self.zero))
+    }
+
     pub fn set_networks(&mut self, networks: Vec<Network>) {
         self.networks = networks;
     }
@@ -321,6 +369,7 @@ impl Ui {
         // A photo should not wait on a dark screen for the next person to wake it.
         self.photo = None;
         self.live = None;
+        self.reading = None;
         self.clear_typed();
         // The shell keeps running, and its output stays for scrolling back.
         self.control = false;
@@ -396,6 +445,12 @@ impl Ui {
             self.message.clear();
             return Some(Request::StopLive);
         }
+        // So does the accelerometer.
+        if page == Page::Level && self.page != Page::Level {
+            self.message.clear();
+            self.reading = None;
+            return Some(Request::Level(false));
+        }
         if self.page != page && request.is_none() {
             self.message.clear();
         }
@@ -412,6 +467,17 @@ impl Ui {
             Press::OpenPower => self.page = Page::Power,
             Press::OpenBluetooth => self.page = Page::Bluetooth,
             Press::OpenCamera => self.page = Page::Camera,
+            Press::OpenLevel => {
+                self.page = Page::Level;
+                self.reading = None;
+                return Some(Request::Level(true));
+            }
+            Press::ZeroLevel => {
+                self.zero = match self.zero {
+                    Some(_) => None,
+                    None => self.reading.map(Level::of),
+                };
+            }
             // During live video, REAR and FRONT switch cameras instead.
             Press::Photo(camera) if self.live.is_some() => {
                 if self.live != Some(camera) {
@@ -549,15 +615,23 @@ impl Ui {
                 ("BLE", Press::OpenBluetooth),
                 ("CAMERA", Press::OpenCamera),
                 ("CONSOLE", Press::OpenConsole),
+                ("LEVEL", Press::OpenLevel),
                 ("POWER", Press::OpenPower),
             ]
             .into_iter()
             .enumerate()
-            .map(|(index, (label, press))| Button {
-                scale: TEXT_SMALL,
-                ..Button::new(split(BOTTOM_ROW, 5, index as u32), label, press)
+            .map(|(index, (label, press))| {
+                let row = if index < 3 { HOME_UPPER_ROW } else { BOTTOM_ROW };
+                Button::new(split(row, 3, index as u32 % 3), label, press)
             })
             .collect(),
+            Page::Level => {
+                let zero = if self.zero.is_some() { "CLEAR" } else { "ZERO" };
+                vec![
+                    Button::new(split(BOTTOM_ROW, 2, 0), zero, Press::ZeroLevel),
+                    Button::new(split(BOTTOM_ROW, 2, 1), "BACK", Press::Home),
+                ]
+            }
             Page::Console => self.console_buttons(),
             Page::Camera => {
                 let mut live = Button::new(split(BOTTOM_ROW, 4, 2), "LIVE", Press::ToggleLive);
@@ -738,7 +812,7 @@ impl Ui {
         };
         match self.page {
             // The status page, above the buttons.
-            Page::Home => screen::draw(canvas, WIDTH, BOTTOM_ROW.y - MARGIN, status),
+            Page::Home => screen::draw(canvas, WIDTH, HOME_UPPER_ROW.y - MARGIN, status),
             Page::Power => title(canvas, "POWER"),
             Page::ConfirmRestart => {
                 title(canvas, "RESTART?");
@@ -757,6 +831,7 @@ impl Ui {
             Page::Bluetooth => render_bluetooth(canvas, status),
             Page::Camera => self.render_camera(canvas),
             Page::Console => self.render_console(canvas),
+            Page::Level => self.render_level(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -840,6 +915,65 @@ impl Ui {
         }
     }
 
+    fn render_level(&self, canvas: &mut Canvas) {
+        title(canvas, "LEVEL");
+        let Some(shown) = self.level() else {
+            if self.message.is_empty() {
+                canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Reading the sensor...", FOREGROUND);
+            }
+            return;
+        };
+        if self.zero.is_some() {
+            canvas.draw_text(MARGIN, 110, TEXT_SMALL, "Zeroed: angles from the zero taken.", MUTED);
+        }
+        let (cx, cy) = LEVEL_CENTER;
+        let travel = |angle: f32, room: u32| (angle / LEVEL_RANGE).clamp(-1.0, 1.0) * room as f32;
+        let bubble = |close: bool| if close { LEVEL_GREEN } else { ACCENT };
+        match shown {
+            Level::Flat { x, y, tilt } => {
+                fill_disc(canvas, cx, cy, LEVEL_RADIUS, PANEL);
+                canvas.fill(Rect { x: cx - LEVEL_RADIUS, y: cy - 1, width: LEVEL_RADIUS * 2, height: 2 }, BUTTON);
+                canvas.fill(Rect { x: cx - 1, y: cy - LEVEL_RADIUS, width: 2, height: LEVEL_RADIUS * 2 }, BUTTON);
+                ring(canvas, cx, cy, BUBBLE_RADIUS + 6, MUTED);
+                // The bubble goes to the raised side, as far as the edge at LEVEL_RANGE.
+                let room = LEVEL_RADIUS - BUBBLE_RADIUS;
+                let scale = if tilt > LEVEL_RANGE { LEVEL_RANGE / tilt } else { 1.0 };
+                let bx = cx as f32 + travel(x * scale, room);
+                let by = cy as f32 - travel(y * scale, room);
+                fill_disc(canvas, bx.round() as u32, by.round() as u32, BUBBLE_RADIUS, bubble(tilt < LEVEL_CLOSE));
+                level_value(canvas, MARGIN, "X", &level::angle_text(x));
+                level_value(canvas, MARGIN + 168, "Y", &level::angle_text(y));
+                level_value(canvas, MARGIN + 336, "TILT", &format!("{tilt:.1}"));
+            }
+            Level::Upright { along_x, angle, lean } => {
+                let half = TUBE_LENGTH / 2;
+                let room = half - BUBBLE_RADIUS - 6;
+                let close = angle.abs() < LEVEL_CLOSE;
+                if along_x {
+                    let tube = Rect { x: cx - half, y: cy - TUBE_WIDTH / 2, width: TUBE_LENGTH, height: TUBE_WIDTH };
+                    canvas.fill(tube, PANEL);
+                    for side in [cx - BUBBLE_RADIUS - 8, cx + BUBBLE_RADIUS + 6] {
+                        canvas.fill(Rect { x: side, y: tube.y, width: 2, height: tube.height }, MUTED);
+                    }
+                    let bx = cx as f32 + travel(angle, room);
+                    fill_disc(canvas, bx.round() as u32, cy, BUBBLE_RADIUS, bubble(close));
+                } else {
+                    let tube = Rect { x: cx - TUBE_WIDTH / 2, y: cy - half, width: TUBE_WIDTH, height: TUBE_LENGTH };
+                    canvas.fill(tube, PANEL);
+                    for side in [cy - BUBBLE_RADIUS - 8, cy + BUBBLE_RADIUS + 6] {
+                        canvas.fill(Rect { x: tube.x, y: side, width: tube.width, height: 2 }, MUTED);
+                    }
+                    let by = cy as f32 - travel(angle, room);
+                    fill_disc(canvas, cx, by.round() as u32, BUBBLE_RADIUS, bubble(close));
+                }
+                level_value(canvas, MARGIN, "ANGLE", &level::angle_text(angle));
+                level_value(canvas, MARGIN + 252, "LEANS BACK", &format!("{:.0}", lean));
+            }
+        }
+        canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 100, TEXT_SMALL, "Degrees. The bubble goes to the", MUTED);
+        canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 124, TEXT_SMALL, "raised side.", MUTED);
+    }
+
     fn render_keyboard_top(&self, canvas: &mut Canvas) {
         title(canvas, "PASSPHRASE");
         let name = self.target.as_deref().map(wifi::display_ssid).unwrap_or_default();
@@ -885,6 +1019,28 @@ fn render_bluetooth(canvas: &mut Canvas, status: &Status) {
         let y = NEARBY_TOP + 34 + index as u32 * NEARBY_STEP;
         canvas.draw_text(MARGIN, y, TEXT_SMALL, &fit(line, width, TEXT_SMALL), FOREGROUND);
     }
+}
+
+/// A label over a value, under the level.
+fn level_value(canvas: &mut Canvas, x: u32, label: &str, value: &str) {
+    canvas.draw_text(x, LEVEL_TEXT_Y, TEXT_SMALL, label, MUTED);
+    canvas.draw_text(x, LEVEL_TEXT_Y + 26, TEXT_LARGE, value, FOREGROUND);
+}
+
+/// A filled circle, one row at a time. It must lie on the screen.
+fn fill_disc(canvas: &mut Canvas, cx: u32, cy: u32, radius: u32, color: Rgb) {
+    let r = radius as i64;
+    for dy in -r..=r {
+        let half = ((r * r - dy * dy) as f64).sqrt() as u32;
+        let y = (cy as i64 + dy) as u32;
+        canvas.fill(Rect { x: cx - half, y, width: half * 2 + 1, height: 1 }, color);
+    }
+}
+
+/// A circle 3 pixels wide, on the panel's background.
+fn ring(canvas: &mut Canvas, cx: u32, cy: u32, radius: u32, color: Rgb) {
+    fill_disc(canvas, cx, cy, radius, color);
+    fill_disc(canvas, cx, cy, radius - 3, PANEL);
 }
 
 fn title(canvas: &mut Canvas, text: &str) {
@@ -942,7 +1098,8 @@ mod tests {
     #[test]
     fn a_button_acts_on_release_over_it() {
         let mut ui = Ui::default();
-        ui.touch(Some((100, 900)));
+        // WI-FI, the first button of the upper row.
+        ui.touch(Some((100, (HOME_UPPER_ROW.y + 30) as i32)));
         assert_eq!(ui.page, Page::Home);
         assert!(matches!(ui.touch(None), Some(Request::Scan)));
         assert_eq!(ui.page, Page::Networks);
@@ -1047,12 +1204,16 @@ mod tests {
         assert_eq!(ui.press_at((4, (NETWORK_ROW_TOP + 5) as i32)), None);
 
         let ui = Ui::default();
-        for index in 0..4 {
-            let left = split(BOTTOM_ROW, 5, index);
-            let gap = left.x + left.width + BUTTON_GAP / 2;
-            assert_eq!(ui.press_at((gap as i32, (BOTTOM_ROW.y + 5) as i32)), None);
+        for row in [HOME_UPPER_ROW, BOTTOM_ROW] {
+            for index in 0..2 {
+                let left = split(row, 3, index);
+                let gap = left.x + left.width + BUTTON_GAP / 2;
+                assert_eq!(ui.press_at((gap as i32, (row.y + 5) as i32)), None);
+            }
+            assert_eq!(ui.press_at((4, (row.y + 5) as i32)), None);
         }
-        assert_eq!(ui.press_at((4, (BOTTOM_ROW.y + 5) as i32)), None);
+        // Between the two rows.
+        assert_eq!(ui.press_at((100, (BOTTOM_ROW.y - BUTTON_GAP / 2) as i32)), None);
     }
 
     #[test]
@@ -1139,6 +1300,7 @@ mod tests {
             (Page::Networks, Layer::Lower),
             (Page::Bluetooth, Layer::Lower),
             (Page::Camera, Layer::Lower),
+            (Page::Level, Layer::Lower),
         ];
         let keyboards = [Layer::Lower, Layer::Upper, Layer::Symbols];
         pages.extend(keyboards.map(|layer| (Page::Keyboard, layer)));
@@ -1176,9 +1338,17 @@ mod tests {
             Page::Bluetooth,
             Page::Camera,
             Page::Console,
+            Page::Level,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
+            ui.render(&mut canvas, &status);
+        }
+        // The level at its limits: flat, standing up, on its side and upside down,
+        // with the bubble pressed to each end.
+        ui.page = Page::Level;
+        for (x, y, z) in [(0.0, 0.0, 1.0), (0.9, -0.9, 1.0), (-1.0, 1.0, -1.0), (0.5, 1.0, 0.2), (-0.5, -1.0, 0.0), (1.0, 0.5, 0.0), (-1.0, -0.5, 0.3)] {
+            ui.reading = Some(Reading { x, y, z });
             ui.render(&mut canvas, &status);
         }
         // A full Bluetooth page, with more rows than fit and over long lines.
@@ -1198,7 +1368,7 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level] {
             ui.page = page;
             for console_keys in [true, false] {
                 ui.console_keys = console_keys;
@@ -1432,5 +1602,33 @@ mod tests {
             sent.extend(input(tap_button(&mut ui, Press::Key(character))));
         }
         assert_eq!(sent, b"ls /data/j2-x.log");
+    }
+
+    #[test]
+    fn the_level_reads_the_sensor_only_while_it_shows() {
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenLevel), Some(Request::Level(true))));
+        assert_eq!(ui.page, Page::Level);
+        ui.set_reading(Reading { x: 0.0, y: 0.0, z: 1.0 });
+        assert!(ui.level().is_some());
+        assert!(matches!(tap_button(&mut ui, Press::Home), Some(Request::Level(false))));
+        assert_eq!(ui.page, Page::Home);
+        assert!(ui.reading.is_none());
+    }
+
+    #[test]
+    fn zero_takes_the_level_shown_and_clear_forgets_it() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenLevel);
+        // Nothing read yet: there is nothing to take.
+        tap_button(&mut ui, Press::ZeroLevel);
+        assert!(ui.zero.is_none());
+        ui.set_reading(Reading { x: 0.05, y: 0.0, z: 1.0 });
+        tap_button(&mut ui, Press::ZeroLevel);
+        let Some(Level::Flat { x, .. }) = ui.level() else { panic!() };
+        assert!(x.abs() < 0.01);
+        assert!(ui.buttons().iter().any(|button| button.label == "CLEAR"));
+        tap_button(&mut ui, Press::ZeroLevel);
+        assert!(ui.zero.is_none());
     }
 }
