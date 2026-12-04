@@ -171,7 +171,7 @@ pub struct Ui {
     typed: String,
     show_typed: bool,
     layer: Layer,
-    /// The last photo or live frame, already sized for the camera page.
+    /// The last photo, already sized for the camera page, or live frame, not yet.
     photo: Option<photo::Rgb>,
     /// The camera showing live video, if any.
     live: Option<&'static str>,
@@ -210,10 +210,12 @@ impl Ui {
         self.photo = Some(photo::fit(image, PHOTO_AREA.width as usize, PHOTO_AREA.height as usize));
     }
 
-    /// Shows a live frame, unless live video has stopped since it was taken.
-    pub fn show_live(&mut self, image: &photo::Rgb) {
+    /// Shows a live frame, unless live video has stopped since it was taken. It is
+    /// kept as it is and shrunk only as it is drawn, without averaging: averaging
+    /// took longer than the camera takes to make a frame.
+    pub fn show_live(&mut self, image: photo::Rgb) {
         if self.live.is_some() {
-            self.set_photo(image);
+            self.photo = Some(image);
         }
     }
 
@@ -564,10 +566,13 @@ impl Ui {
         title(canvas, "CAMERA");
         match &self.photo {
             Some(image) => {
-                let (width, height) = (image.width as u32, image.height as u32);
+                let (width, height) =
+                    photo::fit_size(image.width, image.height, PHOTO_AREA.width as usize, PHOTO_AREA.height as usize);
+                let (width, height) = (width as u32, height as u32);
                 let x = PHOTO_AREA.x + PHOTO_AREA.width.saturating_sub(width) / 2;
                 let y = PHOTO_AREA.y + PHOTO_AREA.height.saturating_sub(height) / 2;
-                canvas.draw_rgb(x, y, width, height, &image.data);
+                let size = (image.width as u32, image.height as u32);
+                canvas.draw_rgb_scaled(x, y, size, &image.data, width, height);
             }
             None if self.live.is_some() => {
                 canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Starting the camera...", FOREGROUND);
@@ -982,8 +987,8 @@ mod tests {
         assert_eq!(ui.live, Some("rear"));
         let mut canvas = Canvas::new(j2_format());
         ui.render(&mut canvas, &Status::default());
-        ui.show_live(&frame);
-        assert_eq!(ui.photo.as_ref().map(|image| (image.width, image.height)), Some((540, 717)));
+        ui.show_live(frame.clone());
+        assert_eq!(ui.photo.as_ref().map(|image| (image.width, image.height)), Some((614, 816)), "kept whole, shrunk as drawn");
         ui.render(&mut canvas, &Status::default());
 
         // REAR and FRONT switch cameras, and the same camera again does nothing.
@@ -993,7 +998,7 @@ mod tests {
         assert!(matches!(tap_button(&mut ui, Press::ToggleLive), Some(Request::StopLive)));
         assert_eq!(ui.live, None);
         // A frame sent before the stop arrives after it and is not shown.
-        ui.show_live(&frame);
+        ui.show_live(frame.clone());
         assert!(ui.photo.is_none());
         // Stopped, REAR takes a photo again.
         assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo("rear"))));
@@ -1006,7 +1011,7 @@ mod tests {
         // Stopping on its own leaves the last frame and says why.
         ui.page = Page::Camera;
         tap_button(&mut ui, Press::ToggleLive);
-        ui.show_live(&frame);
+        ui.show_live(frame.clone());
         ui.live_ended("Live video ended after 3 min".to_string());
         assert_eq!(ui.live, None);
         assert!(ui.photo.is_some());

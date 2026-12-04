@@ -698,10 +698,21 @@ panel, so a slow panel skips frames instead of falling behind. Photos, panel vid
 and web video share the camera: whichever asks second gets "the camera is busy".
 
 Tested from flash on 2026-12-05 by `ui tap` with screenshots and by hand: a rear
-photo in 6.6 s (autofocus included), live rear, front, then rear again. The panel
-draws fewer frames than the camera gives: rear 5.3 fps from the camera, 3.4 drawn;
-front 17.6 and 7.4. Shrinking each frame and converting it pixel by pixel on the
-screen thread is what limits it, and it also slows the rear camera thread.
+photo in 6.6 s (autofocus included), live rear, front, then rear again. At first
+the panel drew fewer frames than the camera gave (rear 5.3 fps from the camera, 3.4
+drawn; front 17.6 and 7.4): averaging each frame down to the page (`photo::fit`)
+took 84 ms for a rear frame on the screen thread, and took CPU from the camera.
+
+Timed on the phone with a throwaway subcommand run over `ssh j2` (no flashing
+needed): fit 84 ms rear, 56 ms front (even with nothing to shrink), render 19 ms,
+copying changed rows to the screen 8 ms, and the loop then slept a full 40 ms.
+Now live frames are kept whole and shrunk as they are drawn, taking the nearest
+pixel (`Canvas::draw_rgb_scaled`), so a rear frame costs about 22 ms plus 8 ms to
+copy; photos are still averaged, by a `fit` twice as fast (row totals, with a test
+that it matches the old one exactly). The loop's 40 ms pause now counts the time
+spent drawing. `opt-level = 3` and NEON were tried and only took a third off `fit`,
+so the size-optimized build stays. Retested from flash: rear 9.3 fps from the
+camera and all 182 frames drawn in 20 s.
 
 Debug commands: `camera probe rear|front [PIN]` sets each list index and opens it,
 sampling the clocks, pins and supplies through the open; `camera mclk rear|front`

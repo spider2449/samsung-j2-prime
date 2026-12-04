@@ -202,7 +202,7 @@ const TOUCH_DEVICE: &str = "/dev/touch";
 /// The A32's touch device was missing once early in a boot, so the search retries.
 const TOUCH_SEARCH: Duration = Duration::from_secs(10);
 /// The touch screen reports about 93 times a second. Redrawing that often would
-/// only load the CPU, so a moving finger redraws at most this often.
+/// only load the CPU, so a moving finger, or live video, redraws at most this often.
 const TOUCH_FRAME: Duration = Duration::from_millis(40);
 /// The screen turns off this long after the last touch, as on the A32, so that the
 /// backlight does not stay on for a whole session.
@@ -1142,6 +1142,7 @@ fn run_status_screen() -> io::Result<()> {
     // A touch that wakes the screen must not also press a button under the finger.
     let mut waking = false;
     loop {
+        let pass_started = Instant::now();
         heartbeat(Service::Screen);
         if FAULT == Some("stall") {
             log("screen: injected stall");
@@ -1196,7 +1197,7 @@ fn run_status_screen() -> io::Result<()> {
                         let image = view.frame.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
                         if let Some(image) = image {
                             last_use = Instant::now();
-                            panel.show_live(&image);
+                            panel.show_live(image);
                             view.shown += 1;
                         }
                     }
@@ -1244,8 +1245,9 @@ fn run_status_screen() -> io::Result<()> {
             thread::park_timeout(CHARGER_FRAME);
         } else {
             // Input during this pause wakes the next park at once, so none is left
-            // waiting, and a moving finger redraws at most once per pause.
-            thread::sleep(TOUCH_FRAME);
+            // waiting, and a moving finger or live video redraws at most once per
+            // TOUCH_FRAME. The time spent drawing counts toward it.
+            thread::sleep(TOUCH_FRAME.saturating_sub(pass_started.elapsed()));
             let next = match &status {
                 Some((read_at, _)) if SCREEN_ON.load(Ordering::Acquire) => SCREEN_INTERVAL
                     .saturating_sub(read_at.elapsed())

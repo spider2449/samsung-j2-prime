@@ -221,6 +221,58 @@ impl Canvas {
         }
     }
 
+    /// Draws a `width` x `height` image of 8-bit RGB triples at `out_width` x
+    /// `out_height`, taking the nearest source pixel: no averaging, so it is quick
+    /// enough for live video. Clipped to the frame; nothing is drawn if `data` is short.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgb_scaled(
+        &mut self,
+        x: u32,
+        y: u32,
+        (width, height): (u32, u32),
+        data: &[u8],
+        out_width: u32,
+        out_height: u32,
+    ) {
+        if out_width == 0 || out_height == 0 || data.len() < width as usize * height as usize * 3 {
+            return;
+        }
+        let bytes = self.format.bytes_per_pixel() as usize;
+        let stride = self.format.stride as usize;
+        let columns = out_width.min(self.format.width.saturating_sub(x)) as usize;
+        let rows = out_height.min(self.format.height.saturating_sub(y)) as usize;
+        let format = self.format;
+        let channels = format.byte_channels();
+        let base = format.encode(Rgb(0, 0, 0)).to_le_bytes();
+        // Where each drawn column takes its pixel from, in bytes into a source row.
+        let sources: Vec<usize> =
+            (0..columns).map(|column| column * width as usize / out_width as usize * 3).collect();
+        let row_bytes = width as usize * 3;
+        for row in 0..rows {
+            let from = row * height as usize / out_height as usize * row_bytes;
+            let source = &data[from..from + row_bytes];
+            let start = (y as usize + row) * stride + x as usize * bytes;
+            let target = &mut self.pixels[start..start + columns * bytes];
+            let pairs = sources.iter().zip(target.chunks_exact_mut(bytes));
+            match channels {
+                Some([red, green, blue]) => {
+                    for (&at, out) in pairs {
+                        out.copy_from_slice(&base[..bytes]);
+                        out[red] = source[at];
+                        out[green] = source[at + 1];
+                        out[blue] = source[at + 2];
+                    }
+                }
+                None => {
+                    for (&at, out) in pairs {
+                        let encoded = format.encode(Rgb(source[at], source[at + 1], source[at + 2])).to_le_bytes();
+                        out.copy_from_slice(&encoded[..bytes]);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn draw_text(&mut self, x: u32, y: u32, scale: u32, text: &str, color: Rgb) {
         for (index, character) in text.chars().enumerate() {
             let left = x + index as u32 * (GLYPH_ADVANCE * scale);
@@ -373,6 +425,24 @@ pub mod tests {
     fn pixel(canvas: &Canvas, x: u32, y: u32) -> [u8; 4] {
         let at = (y * canvas.format.stride + x * 4) as usize;
         canvas.pixels()[at..at + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn draws_scaled_images_from_the_nearest_pixel() {
+        let mut canvas = Canvas::new(rgba8888());
+        // 4x2 drawn at 2x1: columns 0 and 2 of row 0.
+        let data: Vec<u8> = (0..24).collect();
+        canvas.draw_rgb_scaled(10, 10, (4, 2), &data, 2, 1);
+        assert_eq!(pixel(&canvas, 10, 10), [0, 1, 2, 255]);
+        assert_eq!(pixel(&canvas, 11, 10), [6, 7, 8, 255]);
+        assert_eq!(pixel(&canvas, 12, 10), [0, 0, 0, 0]);
+        assert_eq!(pixel(&canvas, 10, 11), [0, 0, 0, 0]);
+        // The same size draws every pixel, and the right edge clips.
+        canvas.draw_rgb_scaled(478, 20, (4, 2), &data, 4, 2);
+        assert_eq!(pixel(&canvas, 479, 21), [15, 16, 17, 255]);
+        // Short data draws nothing.
+        canvas.draw_rgb_scaled(0, 40, (4, 2), &data[..23], 4, 2);
+        assert_eq!(pixel(&canvas, 0, 40), [0, 0, 0, 0]);
     }
 
     #[test]

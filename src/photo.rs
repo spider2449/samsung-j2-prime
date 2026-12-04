@@ -30,6 +30,7 @@ pub const UNIT_GAIN: u32 = 64;
 pub const TARGET_LEVEL: f32 = 180.0;
 
 /// An 8-bit RGB image, rows top to bottom.
+#[derive(Clone)]
 pub struct Rgb {
     pub width: usize,
     pub height: usize,
@@ -357,28 +358,62 @@ fn workers(rows: usize) -> usize {
     std::thread::available_parallelism().map_or(1, |count| count.get()).clamp(1, 4).min(rows.max(1))
 }
 
+/// The size `fit` makes an image of this size: the largest that fits inside
+/// `max_width` x `max_height` with the same shape, never larger than it is.
+pub fn fit_size(width: usize, height: usize, max_width: usize, max_height: usize) -> (usize, usize) {
+    let scale = (max_width as f32 / width as f32).min(max_height as f32 / height as f32).min(1.0);
+    (((width as f32 * scale) as usize).max(1), ((height as f32 * scale) as usize).max(1))
+}
+
+/// `(sum * ceil(2^40 / count)) >> 40` is `sum / count` exactly while
+/// `sum * count < 2^40`; a sum is at most `255 * count`, so for any block of
+/// fewer than 65000 pixels.
+const RECIPROCAL_SHIFT: u32 = 40;
+const RECIPROCAL_ONE: u64 = 1 << RECIPROCAL_SHIFT;
+
 /// Shrinks an image to fit inside `max_width` x `max_height`, keeping its shape,
 /// by averaging the source pixels behind each output pixel. Never enlarges.
 pub fn fit(image: &Rgb, max_width: usize, max_height: usize) -> Rgb {
-    let scale = (max_width as f32 / image.width as f32).min(max_height as f32 / image.height as f32).min(1.0);
-    let width = ((image.width as f32 * scale) as usize).max(1);
-    let height = ((image.height as f32 * scale) as usize).max(1);
+    let (width, height) = fit_size(image.width, image.height, max_width, max_height);
+    if (width, height) == (image.width, image.height) {
+        return Rgb { width, height, data: image.data.clone() };
+    }
+    // The source columns behind each output column, in bytes.
+    let columns: Vec<(usize, usize)> = (0..width)
+        .map(|x| {
+            let left = x * image.width / width;
+            let right = ((x + 1) * image.width / width).max(left + 1);
+            (left * 3, right * 3)
+        })
+        .collect();
+    let row_bytes = image.width * 3;
+    // Dividing by a block's size multiplies by its reciprocal instead: ARMv7 here
+    // has no divide instruction, and a division per value was most of the time.
+    let tallest = (0..height).map(|y| ((y + 1) * image.height / height).max(y * image.height / height + 1) - y * image.height / height).max().unwrap_or(1);
+    let widest = columns.iter().map(|&(left, right)| (right - left) / 3).max().unwrap_or(1);
+    let reciprocals: Vec<u64> = (0..=tallest * widest).map(|count| (RECIPROCAL_ONE + count as u64 - 1) / count.max(1) as u64).collect();
+    // Each output row's source rows are added up once, then each column's span of
+    // those totals, which is much quicker than summing every block on its own.
+    let mut totals = vec![0u32; row_bytes];
     let mut data = Vec::with_capacity(width * height * 3);
     for y in 0..height {
-        let (top, bottom) = (y * image.height / height, ((y + 1) * image.height / height).max(y * image.height / height + 1));
-        for x in 0..width {
-            let (left, right) = (x * image.width / width, ((x + 1) * image.width / width).max(x * image.width / width + 1));
-            let mut sums = [0u32; 3];
-            for sy in top..bottom {
-                for sx in left..right {
-                    let at = (sy * image.width + sx) * 3;
-                    for c in 0..3 {
-                        sums[c] += u32::from(image.data[at + c]);
-                    }
-                }
+        let top = y * image.height / height;
+        let bottom = ((y + 1) * image.height / height).max(top + 1);
+        totals.iter_mut().for_each(|total| *total = 0);
+        for row in image.data[top * row_bytes..bottom * row_bytes].chunks_exact(row_bytes) {
+            for (total, &value) in totals.iter_mut().zip(row) {
+                *total += u32::from(value);
             }
-            let count = ((bottom - top) * (right - left)) as u32;
-            data.extend(sums.iter().map(|sum| (sum / count) as u8));
+        }
+        for &(left, right) in &columns {
+            let reciprocal = reciprocals[(bottom - top) * (right - left) / 3];
+            let mut sums = [0u32; 3];
+            for pixel in totals[left..right].chunks_exact(3) {
+                sums[0] += pixel[0];
+                sums[1] += pixel[1];
+                sums[2] += pixel[2];
+            }
+            data.extend(sums.map(|sum| ((u64::from(sum) * reciprocal) >> RECIPROCAL_SHIFT) as u8));
         }
     }
     Rgb { width, height, data }
@@ -1027,6 +1062,50 @@ mod tests {
         assert!(exposure_settled(170.0, Exposure { shutter: 10, gain: 64 }, limits));
         assert!(exposure_settled(20.0, capped, limits));
         assert!(!exposure_settled(20.0, Exposure { shutter: 10, gain: 64 }, limits));
+    }
+
+    /// The first `fit`, one block at a time, which the quicker one must match.
+    fn fit_by_blocks(image: &Rgb, max_width: usize, max_height: usize) -> Rgb {
+        let scale = (max_width as f32 / image.width as f32).min(max_height as f32 / image.height as f32).min(1.0);
+        let width = ((image.width as f32 * scale) as usize).max(1);
+        let height = ((image.height as f32 * scale) as usize).max(1);
+        let mut data = Vec::with_capacity(width * height * 3);
+        for y in 0..height {
+            let (top, bottom) = (y * image.height / height, ((y + 1) * image.height / height).max(y * image.height / height + 1));
+            for x in 0..width {
+                let (left, right) = (x * image.width / width, ((x + 1) * image.width / width).max(x * image.width / width + 1));
+                let mut sums = [0u32; 3];
+                for sy in top..bottom {
+                    for sx in left..right {
+                        let at = (sy * image.width + sx) * 3;
+                        for c in 0..3 {
+                            sums[c] += u32::from(image.data[at + c]);
+                        }
+                    }
+                }
+                let count = ((bottom - top) * (right - left)) as u32;
+                data.extend(sums.iter().map(|sum| (sum / count) as u8));
+            }
+        }
+        Rgb { width, height, data }
+    }
+
+    #[test]
+    fn fit_matches_averaging_each_block() {
+        // A rear live frame onto the camera page, and shapes with uneven blocks.
+        for (width, height, max_width, max_height) in
+            [(614, 816, 540, 720), (97, 61, 40, 40), (5, 300, 3, 7), (483, 644, 540, 720), (3264, 2456, 13, 9)]
+        {
+            let image = Rgb {
+                width,
+                height,
+                data: (0..width * height * 3).map(|index| (index * 37 % 251) as u8).collect(),
+            };
+            let quick = fit(&image, max_width, max_height);
+            let slow = fit_by_blocks(&image, max_width, max_height);
+            assert_eq!((quick.width, quick.height), (slow.width, slow.height));
+            assert!(quick.data == slow.data, "{width}x{height} into {max_width}x{max_height}");
+        }
     }
 
     #[test]
