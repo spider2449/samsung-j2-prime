@@ -86,6 +86,66 @@ pub fn mean_level(raw: &[u8], stride: usize, width: usize, height: usize, step: 
     }
 }
 
+/// How sharp the middle of a frame is, for autofocus: the energy of the
+/// differences between neighboring quads' green, across and down, over the middle
+/// third of the frame each way. It is divided by the squared mean green, so that a
+/// brighter frame does not score higher. Squaring favors real edges over noise.
+pub fn sharpness(raw: &[u8], stride: usize, width: usize, height: usize, format: RawFormat) -> f32 {
+    let [_, g1_at, g2_at, _] = format.bayer.positions();
+    let (qw, qh) = (width / 2, height / 2);
+    let (left, right) = (qw / 3, 2 * qw / 3);
+    let line_bytes = width * 10 / 8;
+    let (mut top, mut bottom) = (Vec::with_capacity(width), Vec::with_capacity(width));
+    let mut previous: Vec<f32> = Vec::new();
+    let mut current: Vec<f32> = Vec::with_capacity(right - left);
+    let (mut energy, mut sum, mut count) = (0f64, 0f64, 0u64);
+    for qy in qh / 3..2 * qh / 3 {
+        let row = 2 * qy * stride;
+        let (Some(a), Some(b)) = (raw.get(row..row + line_bytes), raw.get(row + stride..row + stride + line_bytes))
+        else {
+            break;
+        };
+        unpack_line(a, width, &mut top);
+        unpack_line(b, width, &mut bottom);
+        current.clear();
+        for qx in left..right.min(top.len() / 2).min(bottom.len() / 2) {
+            let v = [top[2 * qx], top[2 * qx + 1], bottom[2 * qx], bottom[2 * qx + 1]]
+                .map(|value| value.saturating_sub(format.black));
+            current.push(f32::from(v[g1_at] + v[g2_at]));
+        }
+        for (x, &green) in current.iter().enumerate() {
+            sum += f64::from(green);
+            count += 1;
+            if let Some(&next) = current.get(x + 1) {
+                energy += f64::from((next - green) * (next - green));
+            }
+            if let Some(&above) = previous.get(x) {
+                energy += f64::from((green - above) * (green - above));
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let mean = (sum / count as f64).max(1.0);
+    (energy / count as f64 / (mean * mean)) as f32
+}
+
+/// The lens positions autofocus searches, infinity end first, from a camera
+/// module's calibration text "valid macro infinity" (such as "1 699 495"),
+/// widened by `margin` each way and kept within 0..=`top`. `None` if the
+/// calibration is missing, marked invalid, or makes no sense.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn focus_range(calibration: &str, margin: u32, top: u32) -> Option<(u32, u32)> {
+    let values: Vec<u32> = calibration.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
+    let [valid, macro_end, infinity] = values[..] else { return None };
+    if valid != 1 || infinity >= macro_end || macro_end > top {
+        return None;
+    }
+    Some((infinity.saturating_sub(margin), (macro_end + margin).min(top)))
+}
+
 /// The exposure that should bring `mean` to `TARGET_LEVEL`: longer shutter first,
 /// then more gain, and the reverse when darker is needed. A change is at most 8x
 /// per step, because a saturated frame says little about the right exposure.
@@ -824,6 +884,50 @@ mod tests {
     }
 
     const RGGB_64: RawFormat = RawFormat { bayer: Bayer::Rggb, black: 64 };
+
+    /// A raw frame of `width` x `height` whose green follows `pattern(x, y)` on a
+    /// pedestal of 64, with red and blue at a flat 300.
+    fn raw_frame(width: usize, height: usize, pattern: impl Fn(usize, usize) -> u16) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for y in 0..height {
+            let line: Vec<u16> = (0..width)
+                .map(|x| {
+                    let green = (x + y) % 2 == 1; // RGGB: greens where x + y is odd
+                    64 + if green { pattern(x / 2, y / 2) } else { 300 }
+                })
+                .collect();
+            raw.extend(pack_lsb(&line));
+        }
+        raw
+    }
+
+    #[test]
+    fn reads_the_focus_calibration() {
+        assert_eq!(focus_range("1 699 495\n", 60, 1023), Some((435, 759)));
+        assert_eq!(focus_range("1 1000 30", 60, 1023), Some((0, 1023)));
+        assert_eq!(focus_range("0 699 495", 60, 1023), None); // marked invalid
+        assert_eq!(focus_range("1 495 699", 60, 1023), None); // ends swapped
+        assert_eq!(focus_range("1 699", 60, 1023), None);
+        assert_eq!(focus_range("", 60, 1023), None);
+        assert_eq!(focus_range("1 x 495", 60, 1023), None);
+    }
+
+    #[test]
+    fn sharpness_prefers_edges_and_ignores_brightness() {
+        let (width, height) = (96, 96);
+        let stride = width * 10 / 8;
+        // Hard vertical stripes, the same stripes blurred, and a flat field.
+        let sharp = raw_frame(width, height, |qx, _| if qx % 4 < 2 { 100 } else { 400 });
+        let soft = raw_frame(width, height, |qx, _| [175, 250, 325, 250][qx % 4]);
+        let flat = raw_frame(width, height, |_, _| 300);
+        let score = |raw: &[u8]| sharpness(raw, stride, width, height, RGGB_64);
+        assert!(score(&sharp) > 2.0 * score(&soft), "{} vs {}", score(&sharp), score(&soft));
+        assert!(score(&soft) > 0.0);
+        assert_eq!(score(&flat), 0.0);
+        // Twice as bright, same picture: about the same score.
+        let bright = raw_frame(width, height, |qx, _| if qx % 4 < 2 { 200 } else { 800 });
+        assert!((score(&bright) / score(&sharp) - 1.0).abs() < 0.01);
+    }
 
     #[test]
     fn develops_each_bayer_order() {

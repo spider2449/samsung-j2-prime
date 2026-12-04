@@ -422,7 +422,7 @@ fn serve_live(mut stream: TcpStream, name: &'static str) {
             let developed = summary.sent.max(1);
             let per_frame = |total: Duration, count: u32| total.as_millis() / u128::from(count.max(1));
             let seconds = summary.elapsed.as_secs_f32().max(0.001);
-            log(&format!(
+            log(&(format!(
                 "camera: {name} live view ended: sent {} frames {}x{} in {:.0} s ({:.1} fps), {} KB each; \
                  developed {} ({} sensor frames passed over, {} dropped while encoding); per frame {} ms copy, \
                  {} ms develop, {} ms encode, {} ms send; shutter {} gain {:.2}x",
@@ -441,7 +441,7 @@ fn serve_live(mut stream: TcpStream, name: &'static str) {
                 per_frame(sent.sending, sent.frames),
                 summary.exposure.shutter,
                 summary.exposure.gain as f32 / crate::photo::UNIT_GAIN as f32,
-            ));
+            ) + &describe_focus(summary.focus.as_ref())));
         }
         Err(err) => {
             log(&format!("camera: {name} live view failed: {err}"));
@@ -1781,7 +1781,14 @@ fn describe_photo(name: &str, photo: &camera::Photo) -> String {
         photo.elapsed.as_millis(),
         photo.sensor_frame.0,
         photo.sensor_frame.1,
-    )
+    ) + &describe_focus(photo.focus.as_ref())
+}
+
+/// ", focus P (position:score ...)" for a lens that focuses, else nothing.
+fn describe_focus(focus: Option<&camera::Focus>) -> String {
+    let Some(focus) = focus else { return String::new() };
+    let tried: Vec<String> = focus.scores.iter().map(|(position, score)| format!("{position}:{score:.4}")).collect();
+    format!(", focus {} after {} frames ({})", focus.position, focus.settle_frames, tried.join(" "))
 }
 
 /// A stock program with the environment Android gives it.

@@ -67,5 +67,20 @@ fn main() {
         pid1::run();
     }
 
+    // A debugging tool, run from the init's console with `sh` while the init is
+    // not using the camera: which focus motor driver moves the rear lens.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("lens-test") {
+        let named: Vec<String> = std::env::args().skip(2).collect();
+        let all = ["DW9714AF", "DW9807AF", "AD5820AF", "LC898212AF"];
+        let drivers: Vec<&str> =
+            if named.is_empty() { all.to_vec() } else { named.iter().map(String::as_str).collect() };
+        match camera::lens_test(&drivers) {
+            Ok(text) => print!("{text}"),
+            Err(err) => println!("lens test failed: {err}"),
+        }
+        return;
+    }
+
     print!("{}", probe::report());
 }

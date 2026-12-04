@@ -39,12 +39,38 @@ const MAP_SHARED: c_int = 1;
 const SENSOR_DEVICE: &str = "/dev/kd_camera_hw";
 const ISP_DEVICE: &str = "/dev/camera-isp";
 const ION_DEVICE: &str = "/dev/ion";
+/// The rear lens's focus motor (`main_lens.c`).
+const LENS_DEVICE: &str = "/dev/MAINAF";
 /// Where the kernel publishes each device's number.
-const DEVICE_NUMBERS: [(&str, &str); 3] = [
+const DEVICE_NUMBERS: [(&str, &str); 4] = [
     (SENSOR_DEVICE, "/sys/class/sensordrv/kd_camera_hw/dev"),
     (ISP_DEVICE, "/sys/class/ispdrv/camera-isp/dev"),
     (ION_DEVICE, "/sys/class/misc/ion/dev"),
+    (LENS_DEVICE, "/sys/class/actuatordrv_main_af/MAINAF/dev"),
 ];
+
+/// The lens drivers' commands (`lens_info.h`, magic 'A').
+const fn lens_iow(nr: c_ulong, size: c_ulong) -> c_ulong {
+    (1 << 30) | (size << 16) | ((b'A' as c_ulong) << 8) | nr
+}
+/// Takes the position itself as the argument, 0 (far) to 1023.
+const LENS_MOVE_TO: c_ulong = lens_iow(1, 4);
+/// Picks the motor driver by name, a 32-byte string.
+const LENS_SET_DRIVER: c_ulong = lens_iow(10, 32);
+const LENS_TOP: u32 = 1023;
+/// The module's own focus calibration, which the kernel reads from its OTP:
+/// "valid macro infinity", such as "1 699 495".
+const LENS_CALIBRATION: &str = "/sys/class/camera/rear/rear_afcal";
+/// How far past the calibrated ends the search goes, and its step.
+const FOCUS_MARGIN: u32 = 60;
+const FOCUS_STEP: u32 = 24;
+
+/// The lens positions to search, infinity end first. From the calibration, or a
+/// wide middle range if it cannot be read.
+fn lens_range() -> (u32, u32) {
+    let text = fs::read_to_string(LENS_CALIBRATION).unwrap_or_default();
+    photo::focus_range(&text, FOCUS_MARGIN, LENS_TOP).unwrap_or((400, 800))
+}
 
 const fn iowr(nr: c_ulong, size: c_ulong) -> c_ulong {
     (3 << 30) | (size << 16) | ((b'i' as c_ulong) << 8) | nr
@@ -149,6 +175,11 @@ pub struct Camera {
     pub rotation: Rotation,
     /// Live video uses every this many quads across and down.
     live_step: usize,
+    /// The focus motor's driver name in the kernel, if the lens can focus.
+    lens: Option<&'static str>,
+    /// Longest shutter for a photo, in lines; longer than `limits` allows for
+    /// video, since the sensor driver lengthens the frame to fit it.
+    photo_max_shutter: u32,
 }
 
 impl Camera {
@@ -174,6 +205,11 @@ pub const REAR: Camera = Camera {
     format: RawFormat { bayer: Bayer::Rggb, black: 64 },
     rotation: Rotation::Clockwise90,
     live_step: 2, // 614x816
+    // libcameracustom.so lists DW9714AF and DW9807AF for the IMX219; only
+    // DW9807AF moves this lens (`j2-init lens-test`, 2026-12-04).
+    lens: Some("DW9807AF"),
+    // A line is 3448 pixels at 278.4 MHz, 12.4 us: 8000 lines is 1/10 s.
+    photo_max_shutter: 8000,
 };
 
 pub const FRONT: Camera = Camera {
@@ -190,6 +226,8 @@ pub const FRONT: Camera = Camera {
     format: RawFormat { bayer: Bayer::Grbg, black: 64 },
     rotation: Rotation::Clockwise270,
     live_step: 2, // 483x644
+    lens: None,
+    photo_max_shutter: 1990,
 };
 
 pub fn by_name(name: &str) -> Option<&'static Camera> {
@@ -211,9 +249,12 @@ fn busy() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "the camera is busy")
 }
 
+/// The last exposure, held to the video limits: a photo's long shutter would
+/// otherwise slow the start of live video.
 fn remembered_exposure(camera: &Camera) -> Exposure {
-    LAST_EXPOSURE.lock().unwrap_or_else(|p| p.into_inner())[(camera.socket - 1) as usize]
-        .unwrap_or(Exposure { shutter: camera.limits.max_shutter / 2, gain: 2 * UNIT_GAIN })
+    let last = LAST_EXPOSURE.lock().unwrap_or_else(|p| p.into_inner())[(camera.socket - 1) as usize];
+    let exposure = last.unwrap_or(Exposure { shutter: camera.limits.max_shutter / 2, gain: 2 * UNIT_GAIN });
+    Exposure { shutter: exposure.shutter.min(camera.limits.max_shutter), gain: exposure.gain }
 }
 
 fn remember_exposure(camera: &Camera, exposure: Exposure) {
@@ -234,6 +275,19 @@ pub struct Photo {
     pub elapsed: Duration,
     /// What the TG measured of the sensor's frames: pixels and lines.
     pub sensor_frame: (u32, u32),
+    /// Where autofocus put the lens, for a lens that focuses.
+    pub focus: Option<Focus>,
+}
+
+/// The outcome of a focus search.
+#[derive(Clone, Debug)]
+pub struct Focus {
+    /// The lens position chosen, 0 (far) to 1023.
+    pub position: u32,
+    /// Every position tried, in order, with its sharpness.
+    pub scores: Vec<(u32, f32)>,
+    /// Frames the lens took to get back to the chosen position.
+    pub settle_frames: u32,
 }
 
 /// Takes a photo and encodes it as a JPEG.
@@ -255,6 +309,7 @@ pub fn take(camera: &Camera, quality: u32) -> io::Result<Photo> {
         frames: frame.frames,
         elapsed: started.elapsed(),
         sensor_frame: frame.sensor_frame,
+        focus: frame.focus,
     })
 }
 
@@ -462,6 +517,50 @@ pub fn peek(address: u32, count: usize) -> io::Result<String> {
     Ok(text)
 }
 
+/// Tries each focus motor driver on the rear lens while the sensor streams: for
+/// each, moves through a few positions, waits for the lens to settle, and scores
+/// the middle of the frame. A driver that matches the motor shows the score
+/// change with the position. For finding the motor, run as `j2-init lens-test`
+/// while the init is not using the camera.
+pub fn lens_test(drivers: &[&str]) -> io::Result<String> {
+    let camera = Camera { lens: None, ..REAR };
+    let stride = camera.stride();
+    session(&camera, remembered_exposure(&camera), |session| {
+        let mut frames = wait_frames(session.isp, 2)?;
+        let (exposure, mean) = session.settle_exposure(remembered_exposure(&camera), camera.limits, &mut frames)?;
+        let mut text = format!(
+            "exposure {} lines, gain {:.2}x, level {mean:.0}; calibration {:?}\n",
+            exposure.shutter,
+            exposure.gain as f32 / UNIT_GAIN as f32,
+            fs::read_to_string(LENS_CALIBRATION).unwrap_or_default().trim()
+        );
+        let score = || photo::sharpness(session.buffer.bytes(), stride, camera.width, camera.height, camera.format);
+        for driver in drivers {
+            let lens = match Lens::open(driver) {
+                Ok(lens) => lens,
+                Err(err) => {
+                    text += &format!("{driver}: {err}\n");
+                    continue;
+                }
+            };
+            text += &format!("{driver}:");
+            for position in [0, 500, 1023, 500, 700, 0, 300, 600, 900] {
+                if let Err(err) = lens.move_to(position) {
+                    text += &format!(" {position}:{err}");
+                    continue;
+                }
+                // Long enough for a slow lens; then two scores a frame apart.
+                wait_frames(session.isp, 10)?;
+                let first = score();
+                wait_frames(session.isp, 1)?;
+                text += &format!(" {position}:{first:.4}/{:.4}", score());
+            }
+            text += "\n";
+        }
+        Ok(text)
+    })
+}
+
 /// Turns one camera's MCLK on as the kernel does (camtg through the PLL ioctl,
 /// then the TG's PCEN and clock enable), and reads the input level of both MCLK
 /// pads, 45 (rear) and 46 (front), many times before and while it is on, to show
@@ -530,6 +629,7 @@ struct Frame {
     mean_level: f32,
     frames: u32,
     sensor_frame: (u32, u32),
+    focus: Option<Focus>,
 }
 
 /// Creates the device nodes the first time, from the numbers in sysfs.
@@ -683,6 +783,27 @@ impl Drop for IonBuffer<'_> {
     }
 }
 
+/// The focus motor, open while the sensor is powered. Closing it lets the kernel
+/// driver set the lens down gently (DW9807AF_Release steps it down by 100s).
+struct Lens {
+    file: File,
+}
+
+impl Lens {
+    fn open(driver: &str) -> io::Result<Lens> {
+        let file = OpenOptions::new().read(true).write(true).open(LENS_DEVICE)?;
+        let mut name = [0u8; 32];
+        name[..driver.len().min(31)].copy_from_slice(&driver.as_bytes()[..driver.len().min(31)]);
+        call(&file, LENS_SET_DRIVER, name.as_mut_ptr().cast(), "lens set driver")?;
+        Ok(Lens { file })
+    }
+
+    fn move_to(&self, position: u32) -> io::Result<()> {
+        // The position is the argument itself, not a pointer to it.
+        call(&self.file, LENS_MOVE_TO, position.min(LENS_TOP) as usize as *mut c_void, "lens move")
+    }
+}
+
 struct Sensor<'a> {
     file: &'a File,
     socket: u32,
@@ -825,12 +946,78 @@ struct Session<'a> {
     sensor: Sensor<'a>,
     isp: &'a Registers,
     buffer: &'a IonBuffer<'a>,
+    lens: Option<Lens>,
 }
 
 impl Session<'_> {
     fn mean_level(&self, raw: &[u8]) -> f32 {
         let camera = self.camera;
         photo::mean_level(raw, camera.stride(), camera.width, camera.height, 16)
+    }
+
+    /// Auto exposure within `limits` until it settles, from `exposure`; returns
+    /// the exposure and the last mean level, and counts frames in `frames`.
+    fn settle_exposure(
+        &self,
+        mut exposure: Exposure,
+        limits: ExposureLimits,
+        frames: &mut u32,
+    ) -> io::Result<(Exposure, f32)> {
+        let mut mean = 0.0;
+        for _ in 0..8 {
+            *frames += wait_frames(self.isp, 1)?;
+            mean = self.mean_level(self.buffer.bytes());
+            if photo::exposure_settled(mean, exposure, limits) {
+                break;
+            }
+            exposure = photo::next_exposure(exposure, mean, limits);
+            self.sensor.set_exposure(exposure)?;
+            // The sensors apply a new exposure one or two frames later.
+            *frames += wait_frames(self.isp, 2)?;
+        }
+        Ok((exposure, mean))
+    }
+
+    /// Contrast autofocus over the lens's calibrated range, scoring the middle of
+    /// each frame, then back to the sharpest position. `None` for a camera
+    /// without a focus motor. The sweep goes one way in small steps with a few
+    /// frames each, and the return waits for the score to come back, so that a
+    /// lens still moving is not scored.
+    fn focus(&self, frames: &mut u32) -> io::Result<Option<Focus>> {
+        let Some(lens) = &self.lens else { return Ok(None) };
+        let camera = self.camera;
+        let stride = camera.stride();
+        let (top, bottom) = (camera.height / 3 & !1, (2 * camera.height / 3 + 2).min(camera.height) & !1);
+        let mut scratch = vec![0u8; stride * camera.height];
+        let mut score_now = |frames: &mut u32, wait: u32| -> io::Result<f32> {
+            *frames += wait_frames(self.isp, wait)?;
+            // Copy the middle out at once, ahead of the ISP's next frame.
+            let bytes = self.buffer.bytes();
+            scratch[top * stride..bottom * stride].copy_from_slice(&bytes[top * stride..bottom * stride]);
+            Ok(photo::sharpness(&scratch, stride, camera.width, camera.height, camera.format))
+        };
+
+        let (near, far) = lens_range();
+        lens.move_to(near)?;
+        thread::sleep(Duration::from_millis(300));
+        let mut scores: Vec<(u32, f32)> = Vec::new();
+        for position in (near..=far).step_by(FOCUS_STEP as usize) {
+            lens.move_to(position)?;
+            // The frame in progress was partly exposed before the move.
+            scores.push((position, score_now(frames, 3)?));
+        }
+        let (position, peak) = scores.iter().copied().fold((near, f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
+
+        // Back to the sharpest, until the score returns (or a second passes).
+        lens.move_to(position)?;
+        let mut settle = 0;
+        for _ in 0..30 {
+            settle += 1;
+            if score_now(frames, 1)? >= 0.9 * peak {
+                break;
+            }
+        }
+        Ok(Some(Focus { position, scores, settle_frames: settle }))
     }
 }
 
@@ -863,8 +1050,10 @@ fn session<T>(camera: &Camera, start: Exposure, body: impl FnOnce(&Session) -> i
         call(&sensor_file, SENSOR_SET_CURRENT, (&mut current as *mut u32).cast(), "sensor set current")?;
         call_plain(&sensor_file, SENSOR_OPEN, "sensor open")?;
         let sensor = Sensor { file: &sensor_file, socket: camera.socket };
+        // The focus motor is powered with the sensor.
+        let lens = camera.lens.map(Lens::open).transpose()?;
         start_streaming(camera, &sensor, &isp, &seninf, &mipi, &buffer, start)?;
-        body(&Session { camera, sensor, isp: &isp, buffer: &buffer })
+        body(&Session { camera, sensor, isp: &isp, buffer: &buffer, lens })
     })();
 
     isp.clear(TG_VF_CON, 1);
@@ -933,32 +1122,27 @@ fn start_streaming(
     Ok(())
 }
 
-/// Auto exposure until it settles, then one whole frame with the ISP stopped.
+/// Auto exposure at video frame rates, autofocus, then auto exposure again with
+/// the longer photo shutter allowed, and one whole frame with the ISP stopped.
+/// Focusing at 30 fps keeps it quick; the longer shutter then trades a slower
+/// frame for less gain, and so less noise, in dim light.
 fn photo_frame(session: &Session, start: Exposure) -> io::Result<Frame> {
     let (camera, isp) = (session.camera, session.isp);
-    let mut exposure = start;
-    // Measure, adjust, let the change reach a frame, repeat.
     let mut frames = wait_frames(isp, 2)?;
     let size = isp.read(TG_FRMSIZE_ST);
     let sensor_frame = (size >> 16, size & 0xFFFF);
-    let mut mean = 0.0;
-    for _ in 0..8 {
-        frames += wait_frames(isp, 1)?;
-        mean = session.mean_level(session.buffer.bytes());
-        if photo::exposure_settled(mean, exposure, camera.limits) {
-            break;
-        }
-        exposure = photo::next_exposure(exposure, mean, camera.limits);
-        session.sensor.set_exposure(exposure)?;
-        // The sensors apply a new exposure one or two frames later.
-        frames += wait_frames(isp, 2)?;
+    let (mut exposure, mut mean) = session.settle_exposure(start, camera.limits, &mut frames)?;
+    let focus = session.focus(&mut frames)?;
+    if camera.photo_max_shutter > camera.limits.max_shutter {
+        let limits = ExposureLimits { max_shutter: camera.photo_max_shutter, ..camera.limits };
+        (exposure, mean) = session.settle_exposure(exposure, limits, &mut frames)?;
     }
 
     // Stop after the frame in progress, so the buffer holds one whole frame.
     frames += wait_frames(isp, 1)?;
     isp.clear(TG_VF_CON, 1);
     thread::sleep(Duration::from_millis(150));
-    Ok(Frame { raw: session.buffer.bytes().to_vec(), exposure, mean_level: mean, frames, sensor_frame })
+    Ok(Frame { raw: session.buffer.bytes().to_vec(), exposure, mean_level: mean, frames, sensor_frame, focus })
 }
 
 /// Waits for the next frame after `last` (a frame count), returning the new count.
@@ -1000,6 +1184,8 @@ pub struct LiveSummary {
     pub copying: Duration,
     pub developing: Duration,
     pub delivering: Duration,
+    /// Where autofocus put the lens at the start, for a lens that focuses.
+    pub focus: Option<Focus>,
 }
 
 /// Live video: hands a developed image of every frame it keeps up with to
@@ -1023,9 +1209,17 @@ pub fn live(
         copying: Duration::ZERO,
         developing: Duration::ZERO,
         delivering: Duration::ZERO,
+        focus: None,
     };
     let stride = camera.stride();
     let result = session(camera, start, |session| {
+        // Focus once at the start, with the exposure settled first so that the
+        // frames are worth scoring.
+        if session.lens.is_some() {
+            let mut frames = wait_frames(session.isp, 2)?;
+            (summary.exposure, _) = session.settle_exposure(summary.exposure, camera.limits, &mut frames)?;
+            summary.focus = session.focus(&mut frames)?;
+        }
         let mut raw = vec![0u8; stride * camera.height];
         let mut since_change = 0;
         let mut count = frame_count(session.isp);

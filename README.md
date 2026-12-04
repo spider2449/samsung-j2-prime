@@ -624,6 +624,35 @@ world balance. Tested from flash on 2026-12-04 in a dim room lit by a warm lamp:
 both photos have black shadows and natural colors (a brown wardrobe, grey
 clothes, a warm white lamp). The rear one is grainy at 8x gain and still out of focus.
 
+### Rear autofocus and exposure
+
+The rear lens has a voice-coil focus motor on I2C bus 0 (`/dev/MAINAF`, kernel
+`main_lens.c`). `libcameracustom.so` lists both DW9714AF and DW9807AF for the
+IMX219, and the motor driver is picked by name. Only **DW9807AF** moves this lens:
+`j2-init lens-test` (run with `sh` while the init is not using the camera) tries
+every motor driver the kernel has, at fixed positions, aimed at text 15-20 cm away.
+DW9807AF scored 0.061 at position 0, 0.075 at 500 (twice), 0.108 at 700 and 0.13 at
+600; DW9714AF, AD5820AF and LC898212AF stayed at 0.061 everywhere. Under DW9714AF
+the lens never moved, which first looked like a slow or stuck lens.
+
+The module's calibration is in `/sys/class/camera/rear/rear_afcal`, "valid macro
+infinity", `1 699 495` here; the kernel fills it in when the sensor is first opened
+(before that it reads `1 4294967295 4294967295`). Autofocus searches from infinity
+minus 60 to macro plus 60 (435 to 759) in steps of 24, three frames each, scoring
+the middle third of the frame (`photo::sharpness`: squared differences between
+neighboring quads' green, divided by the squared mean), then goes back to the
+sharpest position and waits until the score returns to 90% of the peak. Photos
+focus every time, after exposure settles; live video focuses once at its start.
+Each search is logged with every position's score.
+
+Photos may use a shutter up to 8000 lines (1/10 s; a line is 12.4 us) after
+focusing; the sensor driver lengthens the frame to fit. In dim light this uses
+less gain, so less noise. Live video keeps the 30 fps limit of 2500 lines.
+
+Tested from flash on 2026-12-04, confirmed by the user by eye: a rear live view
+focused at 627 (0.069 at 435, rising to 0.172 at 627, 0.088 at 747) and was back
+at the peak in 3 frames.
+
 ### Web photos and live video
 
 Ported from amazing-a32-os f0531e4 (with the photo addresses of 8594d69, which the
