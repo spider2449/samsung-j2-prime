@@ -217,9 +217,22 @@ The CONSOLE page is a terminal with Alpine's login shell (`/bin/sh -l` in the
 chroot, as root, `TERM=vt100`) on a pseudo-terminal, 44 columns wide, ported from
 amazing-a32-os 07fa8f1. The init's own commands stay on the USB serial console (and
 `sh` and `alpine` there). A small terminal emulator (`src/terminal.rs`) handles what
-a shell and line-based programs use: CR, LF, backspace, tab, cursor moves and erasing;
-colors are dropped and characters other than ASCII show as `?`. Full-screen programs
-such as `vi` or `top` will not draw properly yet (amazing-a32-os d4aa409 is next).
+a shell and line-based programs use: CR, LF, backspace, tab, cursor moves and erasing.
+For full-screen programs (amazing-a32-os d4aa409) it also handles scrolling regions,
+reverse index, inserting and deleting lines, reverse video (dark text on a light bar),
+saving and hiding the cursor, application cursor keys (the arrows then send `ESC O`)
+and the alternate screen, which has no scrollback and gives back the shell's screen on
+exit. Other colors and attributes are dropped, line-drawing characters show as plain
+letters, and characters other than ASCII show as `?`. There are no function keys: in
+`htop`, `q` quits, `h` is help, `k` kills and `/` searches.
+
+Checked on the PC before flashing: `htop` (installed in Alpine) was run on the phone
+on a 44x32 pseudo-terminal with `TERM=vt100` by a python3 script over SSH, and its
+output, fed to this emulator and drawn, showed the CPU and memory bars, the reverse
+header bar and the process list within the 44 columns.
+Then from flash on 2026-12-05: the user started `htop` on the panel by hand, and
+screenshots showed it updating each second-and-a-half (uptime 21 s, then 33 s), with
+its reverse header bar and its F1 to F6 key bar.
 
 Dragging the text with a finger scrolls back through the last 3000 lines, a tag at
 the top right says how far, and typing returns to the end. HIDE and BACK sit beside
