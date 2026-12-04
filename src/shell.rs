@@ -40,7 +40,10 @@ const HELP: &str = "commands:
                         write one camera hardware register, both in hex
   camera mclk rear|front
                         turn that MCLK on briefly and check its pad
-  ui tap X Y            act as if the screen were touched at X Y
+  web password          say whether the web cameras have a password
+  web password NEW|off  set the password for the web cameras (10 to 64
+                        printable characters, no spaces), or turn them off
+  ui tap X Y           act as if the screen were touched at X Y
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -79,6 +82,9 @@ pub trait Platform {
     /// Writes one camera hardware register, for debugging.
     fn camera_poke(&self, address: u32, value: u32) -> io::Result<String>;
     fn camera_mclk(&self, camera: &str) -> io::Result<String>;
+    /// Sets the web password for the cameras, removes it with `Some("off")`, or
+    /// with `None` says whether one is set. Never shows the password.
+    fn web_password(&self, password: Option<&str>) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -199,6 +205,11 @@ fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Re
             }
             [camera @ ("rear" | "front"), path] => report(out, platform.photo(camera, path)),
             _ => writeln!(out, "usage: camera rear|front NEW_FILE, or camera probe rear|front [PIN]"),
+        },
+        ("web", rest) => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["password"] => report(out, platform.web_password(None)),
+            ["password", password] => report(out, platform.web_password(Some(password))),
+            _ => writeln!(out, "usage: web password [NEW|off]"),
         },
         ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
         ("reboot", target @ ("download" | "recovery")) => {
@@ -328,6 +339,18 @@ mod tests {
         fn camera_mclk(&self, camera: &str) -> io::Result<String> {
             Ok(format!("mclk {camera}"))
         }
+        fn web_password(&self, password: Option<&str>) -> io::Result<String> {
+            Ok(format!("web password {password:?}"))
+        }
+    }
+
+    #[test]
+    fn web_password_takes_one_word() {
+        let fake = Fake::default();
+        assert!(session("web password\n", &fake).contains("web password None"));
+        assert!(session("web password s3cret-value\n", &fake).contains("web password Some(\"s3cret-value\")"));
+        assert!(session("web password off\n", &fake).contains("web password Some(\"off\")"));
+        assert!(session("web password two words\n", &fake).contains("usage: web password"));
     }
 
     fn session(input: &str, fake: &Fake) -> String {

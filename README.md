@@ -448,13 +448,15 @@ starts unless all rules were applied. `recv` opens its port only while it runs. 
 `http://PHONE_ADDRESS/` shows the rows of the panel's home page (uptime, battery, data,
 USB, Wi-Fi, network, SSH, Bluetooth) and the last 40 lines of the persistent log. It
 reloads itself every 15 seconds. `/status.json` has the same values for scripts, and
-`/bluetooth.json` the devices the BLE scan heard (see Bluetooth). The page only reads: it
-takes nothing but the path, so it has no login, and the firewall only lets private
+`/bluetooth.json` the devices the BLE scan heard (see Bluetooth). These only read: they
+take nothing but the path, so they have no login. The cameras (`/camera/...`, see
+Camera) need the web password. The firewall only lets private
 addresses reach port 80. It is part of the init (`src/web.rs`, ported from amazing-a32-os
 at 8073ff8), with no web server program, and does not run in charger mode.
 
 Requests are served one at a time, so that no client can use up the phone's memory or
-threads. A client that connects and sends nothing therefore delays the others by up to
+threads; only a live camera view gets its own thread, and a second view is refused
+at once. A client that connects and sends nothing therefore delays the others by up to
 5 seconds, its time limit. Requests over 4 KiB get `431`, other methods than `GET` get
 `405`, a malformed request line `400`, and other paths `404`. The SSID and log lines are
 escaped, so a network name cannot add HTML to the page.
@@ -621,6 +623,39 @@ reads each camera's order and subtracts a pedestal of 64 (10-bit) before the gra
 world balance. Tested from flash on 2026-12-04 in a dim room lit by a warm lamp:
 both photos have black shadows and natural colors (a brown wardrobe, grey
 clothes, a warm white lamp). The rear one is grainy at 8x gain and still out of focus.
+
+### Web photos and live video
+
+Ported from amazing-a32-os f0531e4 (with the photo addresses of 8594d69, which the
+first port left out): `/camera/rear.jpg` and `/camera/front.jpg` take a photo, and
+`/camera/rear.mjpg` and `/camera/front.mjpg` stream live video as MJPEG
+(`multipart/x-mixed-replace`), which browsers show directly. A view ends when the
+viewer leaves or after 10 minutes. Only one photo or view at a time: anything
+else gets 503 "the camera is busy" at once.
+
+They need a password, set on the console with `web password NEW` (10 to 64
+printable characters, no spaces; `web password off` removes it, `web password`
+says whether one is set). It is kept in `/data/j2/web-password`, readable by root
+only. Without one the camera addresses answer 403. Browsers ask for it (HTTP Basic,
+any user name); a wrong one is logged with the client's address and answered after
+a second. Plain HTTP sends the password readably, so it only keeps out people on
+the network who do not watch its traffic.
+
+Live video keeps the sensor streaming in the same full-size mode as photos. After
+each frame the camera thread copies the lines it needs out of the ION buffer
+before the ISP overwrites them, develops every second quad across and down (rear
+614x816, front 483x644), and hands the image to an encoding thread; a frame that
+arrives while the encoder is busy is dropped, so the picture stays current. Auto
+exposure keeps adjusting. Developing and JPEG encoding split their rows between
+the four cores. The A32's faster `photo.rs` came with it, with the J2's Bayer
+orders and black level added back.
+
+Tested from flash on 2026-12-04 from the PC over Wi-Fi: 403 with no password set,
+401 without and with a wrong password (the wrong one after 1.0 s and logged), a
+front photo in 1.1 s, and 30 s of each live view, both upright with the same colors
+as the photos. Rear: 10.7 fps, 123 KB frames at 8x gain in a dim room, per frame 30
+ms copy, 56 ms develop, 44 ms encode, 2 ms send. Front: 17.6 fps, 26 KB frames, 18,
+34, 26 and 0 ms. Developing on the camera thread is what limits the rate.
 
 Debug commands: `camera probe rear|front [PIN]` sets each list index and opens it,
 sampling the clocks, pins and supplies through the open; `camera mclk rear|front`
