@@ -45,6 +45,8 @@ mod sntp;
 #[cfg(any(target_os = "linux", test))]
 mod storage;
 #[cfg(any(target_os = "linux", test))]
+mod terminal;
+#[cfg(any(target_os = "linux", test))]
 mod transfer;
 #[cfg(any(target_os = "linux", test))]
 mod ui;

@@ -732,8 +732,59 @@ enum PanelInput {
     /// The live view with this number has a new frame waiting, or ended and why.
     LiveFrame(u32),
     LiveEnded(u32, String),
-    /// Output of a command run from the console page.
-    Console(String),
+    /// What the console's shell wrote, and that it ended.
+    TerminalOutput(Vec<u8>),
+    TerminalEnded,
+}
+
+/// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
+struct ConsoleShell {
+    master: File,
+    child: std::process::Child,
+}
+
+impl ConsoleShell {
+    /// Starts Alpine's shell, with a thread passing its output to the panel.
+    fn start(columns: usize, rows: usize) -> io::Result<Self> {
+        let (master, child) = crate::alpine::start_shell(columns, rows)?;
+        let mut output = master.try_clone()?;
+        log(&format!("panel: console shell started as {}", child.id()));
+        thread::Builder::new().name("console-shell".into()).spawn(move || {
+            let mut buffer = [0u8; 4096];
+            // Reading fails with EIO once the shell and everything it started end.
+            while let Ok(length @ 1..) = output.read(&mut buffer) {
+                send_to_panel(PanelInput::TerminalOutput(buffer[..length].to_vec()));
+            }
+            send_to_panel(PanelInput::TerminalEnded);
+        })?;
+        Ok(ConsoleShell { master, child })
+    }
+}
+
+/// Acts on the console page's requests: they need the shell at once, so they are
+/// not queued behind slow work. Nothing typed is logged.
+fn console_request(shell: &mut Option<ConsoleShell>, panel: &mut Ui, request: Request) {
+    if shell.is_none() {
+        let (columns, rows) = panel.terminal_dimensions();
+        match ConsoleShell::start(columns, rows) {
+            Ok(started) => *shell = Some(started),
+            Err(err) => {
+                log(&format!("panel: console shell not started: {err}"));
+                panel.terminal_note(&format!("[the shell did not start: {err}]"));
+                return;
+            }
+        }
+    }
+    let Some(running) = shell else { return };
+    let result = match request {
+        Request::TerminalSize { columns, rows } => crate::alpine::set_terminal_size(&running.master, columns, rows),
+        Request::TerminalInput(bytes) => running.master.write_all(&bytes),
+        _ => Ok(()),
+    };
+    // A shell that just ended is reported by its output thread.
+    if let Err(err) = result {
+        log(&format!("panel: console write failed: {err}"));
+    }
 }
 
 /// Live video on the panel ends after this long; LIVE starts it again. Frames keep
@@ -1137,6 +1188,7 @@ fn run_status_screen() -> io::Result<()> {
     let mut panel = Ui::default();
     let mut live: Option<LiveView> = None;
     let mut live_count = 0u32;
+    let mut shell: Option<ConsoleShell> = None;
     // Read every interval, not on each redraw for a touch, because it reads the log.
     let mut status: Option<(Instant, Status)> = None;
     let mut last_use = Instant::now();
@@ -1176,6 +1228,10 @@ fn run_status_screen() -> io::Result<()> {
                                 live_request(&mut live, &mut live_count, &mut panel, request);
                                 continue;
                             }
+                            if matches!(request, Request::TerminalSize { .. } | Request::TerminalInput(_)) {
+                                console_request(&mut shell, &mut panel, request);
+                                continue;
+                            }
                             match PANEL_REQUESTS.get() {
                                 Some(requests) => {
                                     let _ = requests.send(request);
@@ -1193,12 +1249,18 @@ fn run_status_screen() -> io::Result<()> {
                         last_use = Instant::now();
                         panel.set_photo(&image);
                     }
-                    // Dropped if the screen went dark meanwhile, like what was typed.
-                    PanelInput::Console(output) if SCREEN_ON.load(Ordering::Acquire) => {
-                        last_use = Instant::now();
-                        panel.add_console_output(&output);
+                    // Output does not keep the screen on: a program like `top` would
+                    // never let it turn off.
+                    PanelInput::TerminalOutput(bytes) => panel.terminal_output(&bytes),
+                    PanelInput::TerminalEnded => {
+                        if let Some(mut ended) = shell.take() {
+                            // The reaper may have collected it first.
+                            let status = with_child_waited(|| ended.child.wait())
+                                .map_or_else(|_| "exited".to_string(), |status| status.to_string());
+                            log(&format!("panel: console shell ended: {status}"));
+                            panel.terminal_note(&format!("[the shell ended: {status}; type to start a new one]"));
+                        }
                     }
-                    PanelInput::Console(_) => {}
                     // Frames from a view already stopped or replaced are dropped.
                     PanelInput::LiveFrame(number) => {
                         let Some(view) = live.as_mut().filter(|view| view.number == number) else { continue };
@@ -1307,18 +1369,8 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                 }
                 Err(err) => say(format!("Photo failed: {err}")),
             },
-            Request::Console(line) => {
-                // Only the command name is logged: the rest can hold a password.
-                let name = line.split_whitespace().next().unwrap_or_default();
-                log(&format!("panel: console runs {name}"));
-                let mut output = Vec::new();
-                let _ = shell::execute(&line, &mut output, &KernelPlatform);
-                if output.is_empty() {
-                    output.extend_from_slice(b"(no output)
-");
-                }
-                send_to_panel(PanelInput::Console(String::from_utf8_lossy(&output).into_owned()));
-            }
+            // Handled by the panel loop, which owns the shell; never sent here.
+            Request::TerminalSize { .. } | Request::TerminalInput(_) => {}
             Request::Bluetooth(on) => match KernelPlatform.bluetooth(Some(on)) {
                 Ok(report) => say(report.lines().next().unwrap_or_default().to_string()),
                 Err(err) => say(format!("Bluetooth failed: {err}")),
@@ -1775,8 +1827,10 @@ impl Platform for KernelPlatform {
         set_screen(on);
     }
 
-    fn tap(&self, x: i32, y: i32) {
-        send_to_panel(PanelInput::Touch(Some((x, y))));
+    fn touch(&self, path: &[(i32, i32)]) {
+        for &position in path {
+            send_to_panel(PanelInput::Touch(Some(position)));
+        }
         send_to_panel(PanelInput::Touch(None));
     }
 

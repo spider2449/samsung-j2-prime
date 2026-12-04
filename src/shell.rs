@@ -44,6 +44,7 @@ const HELP: &str = "commands:
   web password NEW|off  set the password for the web cameras (10 to 64
                         printable characters, no spaces), or turn them off
   ui tap X Y            act as if the screen were touched at X Y
+  ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -58,8 +59,9 @@ pub trait Platform {
     fn init_log(&self) -> io::Result<String>;
     /// Turns the backlight on or off.
     fn set_screen(&self, on: bool);
-    /// Acts as if a finger touched the screen at a position and lifted.
-    fn tap(&self, x: i32, y: i32);
+    /// Acts as if a finger touched the screen, moved through these positions, then
+    /// lifted.
+    fn touch(&self, path: &[(i32, i32)]);
     /// Runs a line with the stock shell and returns its output.
     fn run_stock_shell(&self, line: &str) -> io::Result<Vec<u8>>;
     fn wifi_status(&self) -> io::Result<String>;
@@ -227,12 +229,21 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
         ("ui", rest) => match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["tap", x, y] => match (x.parse(), y.parse()) {
                 (Ok(x), Ok(y)) => {
-                    platform.tap(x, y);
+                    platform.touch(&[(x, y)]);
                     Ok(())
                 }
                 _ => writeln!(out, "usage: ui tap X Y"),
             },
-            _ => writeln!(out, "usage: ui tap X Y"),
+            ["drag", numbers @ ..] if numbers.len() == 4 => {
+                match numbers.iter().map(|number| number.parse::<i32>()).collect::<Result<Vec<_>, _>>() {
+                    Ok(n) => {
+                        platform.touch(&drag_path((n[0], n[1]), (n[2], n[3])));
+                        Ok(())
+                    }
+                    Err(_) => writeln!(out, "usage: ui drag X1 Y1 X2 Y2"),
+                }
+            }
+            _ => writeln!(out, "usage: ui tap X Y, or ui drag X1 Y1 X2 Y2"),
         },
         ("poweroff", _) => writeln!(out, "poweroff failed: {}", platform.power_off()),
         _ => writeln!(out, "unknown command: {line} (try help)"),
@@ -269,6 +280,11 @@ fn list(path: &str, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+/// A finger's path from one point to another, in ten even steps.
+fn drag_path(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+    (0..=10).map(|step| (from.0 + (to.0 - from.0) * step / 10, from.1 + (to.1 - from.1) * step / 10)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,7 +294,7 @@ mod tests {
     struct Fake {
         reboots: RefCell<Vec<Option<String>>>,
         screens: RefCell<Vec<bool>>,
-        taps: RefCell<Vec<(i32, i32)>>,
+        touches: RefCell<Vec<Vec<(i32, i32)>>>,
     }
 
     impl Platform for Fake {
@@ -295,8 +311,8 @@ mod tests {
         fn init_log(&self) -> io::Result<String> {
             Ok("[0.5] started\n".into())
         }
-        fn tap(&self, x: i32, y: i32) {
-            self.taps.borrow_mut().push((x, y));
+        fn touch(&self, path: &[(i32, i32)]) {
+            self.touches.borrow_mut().push(path.to_vec());
         }
         fn set_screen(&self, on: bool) {
             self.screens.borrow_mut().push(on);
@@ -422,9 +438,14 @@ mod tests {
     #[test]
     fn tap_needs_a_position() {
         let fake = Fake::default();
-        let text = session("ui tap 10 20\nui tap 10\nui tap x 20\nui\n", &fake);
-        assert_eq!(*fake.taps.borrow(), vec![(10, 20)]);
-        assert_eq!(text.matches("usage: ui tap X Y").count(), 3);
+        let text = session("ui tap 10 20\nui tap 10\nui tap x 20\nui\nui drag 1 2 3\nui drag 1 2 x 4\n", &fake);
+        assert_eq!(*fake.touches.borrow(), vec![vec![(10, 20)]]);
+        assert_eq!(text.matches("usage: ui tap X Y").count(), 4);
+        assert_eq!(text.matches("usage: ui drag X1 Y1 X2 Y2").count(), 1);
+        let fake = Fake::default();
+        session("ui drag 0 0 10 100\n", &fake);
+        let path = fake.touches.borrow()[0].clone();
+        assert_eq!((path.len(), path[0], path[5], path[10]), (11, (0, 0), (5, 50), (10, 100)));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use crate::display::{Canvas, Rect, Rgb, ACCENT, BACKGROUND, FOREGROUND};
 use crate::photo;
 use crate::screen::{self, Status};
+use crate::terminal::{key_bytes, Terminal};
 use crate::wifi::{self, Credentials, Network};
 
 const BUTTON: Rgb = Rgb(44, 58, 80);
@@ -46,29 +47,22 @@ const KEYBOARD_MESSAGE_Y: u32 = 410;
 const PHOTO_AREA: Rect = Rect { x: 0, y: 124, width: WIDTH, height: 720 };
 
 const PASSPHRASE_LIMIT: usize = 63;
-/// The console page: output lines under the message, above the line being typed and
-/// the keyboard, or down to the bottom row with the keyboard hidden. Its keys are
-/// shorter than the passphrase keyboard's, and its other buttons sit beside the
-/// title, to leave more room for output.
-const COMMAND_LIMIT: usize = 200;
-const CONSOLE_KEEP: usize = 2000;
-const CONSOLE_TOP: u32 = 124;
-const CONSOLE_LINE: u32 = 18;
-const CONSOLE_KEY_HEIGHT: u32 = 54;
-const CONSOLE_KEY_TOP: u32 = HEIGHT - 6 - 5 * CONSOLE_KEY_HEIGHT;
-const CONSOLE_INPUT: Rect = Rect { x: 0, y: CONSOLE_KEY_TOP - 56, width: WIDTH, height: 52 };
+/// The console page: the title with two buttons beside it, the terminal, and a
+/// keyboard of six short rows at the bottom, which can be hidden to show more lines.
+/// The terminal starts right under the buttons: the page has no message line.
+const TERMINAL_LEFT: u32 = 6;
+const TERMINAL_TOP: u32 = 86;
+const TERMINAL_LINE: u32 = 18;
+const TERMINAL_COLUMNS: usize = ((WIDTH - TERMINAL_LEFT * 2) / (CHAR_WIDTH * TEXT_SMALL)) as usize;
+const TERMINAL_KEY_HEIGHT: u32 = 48;
+const TERMINAL_KEYS_TOP: u32 = HEIGHT - 6 * TERMINAL_KEY_HEIGHT;
 /// Right of the title "CONSOLE", which ends at x 228.
 const CONSOLE_BAR: Rect = Rect { x: 294, y: 14, width: WIDTH - MARGIN - 294, height: 60 };
-const CONSOLE_COLUMNS: usize = ((WIDTH - MARGIN * 2) / (CHAR_WIDTH * TEXT_SMALL)) as usize;
-/// Commands kept for LAST.
-const HISTORY_KEEP: usize = 20;
-/// Marks a typed command in the output, as the serial console's prompt does.
-const CONSOLE_PROMPT: &str = "j2> ";
 
 // Laid out like a phone keyboard, as in amazing-a32-os 08defcb: digits on top, then
 // three rows of letters, the last between SHIFT and DEL. The symbol layer holds every
 // other printable character; the console's bottom row also has `/`, `-` and `.`,
-// which commands use most.
+// which commands and paths use most.
 const LOWER: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
 const UPPER: [&str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
 const SYMBOLS: [&str; 4] = ["!@#$%^&*()", "-_=+[]{}`~", ";:'\"<>?", "/\\|,."];
@@ -88,8 +82,10 @@ pub enum Request {
     /// any live video already shown.
     Live(&'static str),
     StopLive,
-    /// Runs a line as the serial console would.
-    Console(String),
+    /// Starts the console's shell if it is not running, and gives it this size.
+    TerminalSize { columns: usize, rows: usize },
+    /// What was typed on the console page, for the shell.
+    TerminalInput(Vec<u8>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -151,13 +147,15 @@ enum Press {
     Photo(&'static str),
     ToggleLive,
     OpenConsole,
-    Run,
-    /// Brings back an earlier command, one further back each time.
-    LastCommand,
-    /// Hides or shows the keyboard, to see more output.
+    /// Hides or shows the console's keyboard, to see more lines.
     ToggleConsoleKeys,
-    ScrollUp,
-    ScrollDown,
+    /// The console's own keys: Ctrl for the next key, Esc, Tab, Enter, and the
+    /// arrows by the letter of their escape sequence (A up, B down, C right, D left).
+    Control,
+    Escape,
+    Tab,
+    Enter,
+    Arrow(u8),
 }
 
 struct Button {
@@ -207,15 +205,14 @@ pub struct Ui {
     photo: Option<photo::Rgb>,
     /// The camera showing live video, if any.
     live: Option<&'static str>,
-    /// The console page: the line being typed, earlier commands (newest last) and
-    /// how far LAST has gone back, the output so far, whether the keyboard shows,
-    /// and how many wrapped lines the view is scrolled up from the end.
-    command: String,
-    history: Vec<String>,
-    history_back: usize,
-    console: Vec<String>,
+    /// The console page: the shell's output, whether the keyboard shows, whether
+    /// Ctrl is held for the next key, how many lines the view is scrolled back,
+    /// and while a finger drags the text, where it started and the scroll then.
+    terminal: Terminal,
     console_keys: bool,
+    control: bool,
     console_scroll: usize,
+    drag: Option<(i32, usize)>,
 }
 
 impl Default for Ui {
@@ -233,40 +230,19 @@ impl Default for Ui {
             layer: Layer::Lower,
             photo: None,
             live: None,
-            command: String::new(),
-            history: Vec::new(),
-            history_back: 0,
-            console: Vec::new(),
+            terminal: Terminal::new(TERMINAL_COLUMNS, terminal_rows(true)),
             console_keys: true,
+            control: false,
             console_scroll: 0,
+            drag: None,
         }
     }
 }
 
-/// Splits lines into screen lines of at most `columns` characters, at a space
-/// where there is one past the line's indentation, otherwise anywhere.
-fn wrap(lines: &[String], columns: usize) -> Vec<String> {
-    let columns = columns.max(1);
-    let mut out = Vec::new();
-    for line in lines {
-        let mut rest: Vec<char> = line.chars().collect();
-        if rest.is_empty() {
-            out.push(String::new());
-        }
-        while !rest.is_empty() {
-            if rest.len() <= columns {
-                out.push(rest.iter().collect());
-                break;
-            }
-            let indent = rest.iter().take_while(|character| **character == ' ').count();
-            let cut = (indent + 1..=columns).rev().find(|&at| rest[at] == ' ').unwrap_or(columns);
-            out.push(rest[..cut].iter().collect::<String>().trim_end().to_string());
-            // The spaces at the break are not carried to the next line.
-            let next = (cut..rest.len()).find(|&at| rest[at] != ' ').unwrap_or(rest.len());
-            rest.drain(..next);
-        }
-    }
-    out
+/// How many lines the console shows, with or without the keyboard.
+fn terminal_rows(keys: bool) -> usize {
+    let bottom = if keys { TERMINAL_KEYS_TOP } else { HEIGHT };
+    ((bottom - 6 - TERMINAL_TOP) / TERMINAL_LINE) as usize
 }
 
 impl Ui {
@@ -299,21 +275,40 @@ impl Ui {
         self.message = message;
     }
 
-    /// Adds a command's output to the console page and shows its end. Tabs become
-    /// spaces and other characters the font lacks become `?`.
-    pub fn add_console_output(&mut self, text: &str) {
-        for line in text.lines() {
-            let line = line
-                .replace('\t', "    ")
-                .chars()
-                .map(|character| if (' '..='~').contains(&character) { character } else { '?' })
-                .collect();
-            self.console.push(line);
+    /// Output from the console's shell. A view scrolled back stays on the same lines.
+    pub fn terminal_output(&mut self, bytes: &[u8]) {
+        let added = self.terminal.feed(bytes);
+        if self.console_scroll > 0 {
+            self.console_scroll = (self.console_scroll + added).min(self.max_scroll());
         }
-        let excess = self.console.len().saturating_sub(CONSOLE_KEEP);
-        self.console.drain(..excess);
+    }
+
+    /// A note from this system on the console, such as that the shell ended.
+    pub fn terminal_note(&mut self, text: &str) {
+        self.terminal.note(text);
         self.console_scroll = 0;
-        self.message.clear();
+    }
+
+    /// The furthest the console can scroll back: to its first line at the top.
+    fn max_scroll(&self) -> usize {
+        self.terminal.lines().len().saturating_sub(self.terminal.rows())
+    }
+
+    /// The console's columns and rows now.
+    pub fn terminal_dimensions(&self) -> (usize, usize) {
+        (self.terminal.columns(), self.terminal.rows())
+    }
+
+    /// The console's size request, for when it opens or the keyboard changes.
+    fn terminal_size(&self) -> Request {
+        Request::TerminalSize { columns: self.terminal.columns(), rows: self.terminal.rows() }
+    }
+
+    /// Bytes for the shell; typing also brings the view back to the end.
+    fn send(&mut self, bytes: Vec<u8>) -> Option<Request> {
+        self.control = false;
+        self.console_scroll = 0;
+        Some(Request::TerminalInput(bytes))
     }
 
     /// Back to the home page, without anything typed. Used when the screen turns off,
@@ -327,19 +322,10 @@ impl Ui {
         self.photo = None;
         self.live = None;
         self.clear_typed();
-        // Nor console commands and output, which can hold a password.
-        self.command.clear();
-        self.history.clear();
-        self.history_back = 0;
-        self.console.clear();
-        self.console_keys = true;
+        // The shell keeps running, and its output stays for scrolling back.
+        self.control = false;
         self.console_scroll = 0;
-    }
-
-    /// How many output lines the console page shows now.
-    fn console_rows(&self) -> usize {
-        let bottom = if self.console_keys { CONSOLE_INPUT.y } else { BOTTOM_ROW.y };
-        ((bottom - 8 - CONSOLE_TOP) / CONSOLE_LINE) as usize
+        self.drag = None;
     }
 
     /// SHIFT applies to one key, as on a phone keyboard.
@@ -364,12 +350,28 @@ impl Ui {
                 if !self.finger_down {
                     self.finger_down = true;
                     self.pressed = self.press_at(position);
+                    // On the console's text, a finger drags the view instead.
+                    let text_bottom = if self.console_keys { TERMINAL_KEYS_TOP } else { HEIGHT };
+                    if self.page == Page::Console
+                        && self.pressed.is_none()
+                        && position.1 >= TERMINAL_TOP as i32 - 6
+                        && position.1 < text_bottom as i32
+                    {
+                        self.drag = Some((position.1, self.console_scroll));
+                    }
+                }
+                if let Some((start, scroll)) = self.drag {
+                    // Pulling the text down shows earlier lines.
+                    let lines = (position.1 - start) / TERMINAL_LINE as i32;
+                    let wanted = scroll as i64 + i64::from(lines);
+                    self.console_scroll = wanted.clamp(0, self.max_scroll() as i64) as usize;
                 }
                 self.position = position;
                 None
             }
             None => {
                 self.finger_down = false;
+                self.drag = None;
                 let pressed = self.pressed.take()?;
                 if self.press_at(self.position) == Some(pressed) {
                     self.act(pressed)
@@ -473,13 +475,10 @@ impl Ui {
             }
             Press::Key(character) if self.page == Page::Console => {
                 self.release_shift();
-                if self.command.len() < COMMAND_LIMIT {
-                    self.command.push(character);
-                }
+                let bytes = key_bytes(character, self.control);
+                return self.send(bytes);
             }
-            Press::Delete if self.page == Page::Console => {
-                self.command.pop();
-            }
+            Press::Delete if self.page == Page::Console => return self.send(vec![0x7F]),
             Press::Key(character) => {
                 self.release_shift();
                 if self.typed.len() < PASSPHRASE_LIMIT {
@@ -490,49 +489,21 @@ impl Ui {
             Press::Delete => {
                 self.typed.pop();
             }
-            Press::OpenConsole => self.page = Page::Console,
-            Press::Run => {
-                let line = self.command.trim().to_string();
-                if !line.is_empty() {
-                    self.command.clear();
-                    self.console.push(format!("{CONSOLE_PROMPT}{line}"));
-                    self.console_scroll = 0;
-                    self.history.retain(|earlier| *earlier != line);
-                    self.history.push(line.clone());
-                    let excess = self.history.len().saturating_sub(HISTORY_KEEP);
-                    self.history.drain(..excess);
-                    self.history_back = 0;
-                    self.message = "Running...".to_string();
-                    return Some(Request::Console(line));
-                }
-            }
-            Press::LastCommand => {
-                if !self.history.is_empty() {
-                    self.history_back = self.history_back % self.history.len() + 1;
-                    self.command = self.history[self.history.len() - self.history_back].clone();
-                }
+            Press::OpenConsole => {
+                self.page = Page::Console;
+                return Some(self.terminal_size());
             }
             Press::ToggleConsoleKeys => {
                 self.console_keys = !self.console_keys;
-                self.console_scroll = 0;
+                self.terminal.resize(TERMINAL_COLUMNS, terminal_rows(self.console_keys));
+                self.console_scroll = self.console_scroll.min(self.max_scroll());
+                return Some(self.terminal_size());
             }
-            Press::ScrollUp | Press::ScrollDown => {
-                let rows = self.console_rows();
-                let total = wrap(&self.console, CONSOLE_COLUMNS).len();
-                let page = rows.saturating_sub(1).max(1);
-                let before = self.console_scroll;
-                self.console_scroll = if press == Press::ScrollUp {
-                    (self.console_scroll + page).min(total.saturating_sub(rows))
-                } else {
-                    self.console_scroll.saturating_sub(page)
-                };
-                // Say why nothing moved, such as when all the output fits.
-                self.message = match (self.console_scroll == before, press == Press::ScrollUp) {
-                    (false, _) => String::new(),
-                    (true, true) => "At the first line".to_string(),
-                    (true, false) => "At the newest line".to_string(),
-                };
-            }
+            Press::Control => self.control = !self.control,
+            Press::Escape => return self.send(vec![0x1B]),
+            Press::Tab => return self.send(vec![b'\t']),
+            Press::Enter => return self.send(vec![b'\r']),
+            Press::Arrow(letter) => return self.send(vec![0x1B, b'[', letter]),
             Press::Shift => {
                 self.layer = match self.layer {
                     Layer::Lower => Layer::Upper,
@@ -584,37 +555,7 @@ impl Ui {
                 ..Button::new(split(BOTTOM_ROW, 5, index as u32), label, press)
             })
             .collect(),
-            Page::Console => {
-                let toggle = if self.console_keys { "HIDE" } else { "KEYS" };
-                let mut buttons = vec![
-                    Button::new(split(CONSOLE_BAR, 2, 0), toggle, Press::ToggleConsoleKeys),
-                    Button::new(split(CONSOLE_BAR, 2, 1), "BACK", Press::Home),
-                ];
-                if self.console_keys {
-                    buttons.extend(self.key_rows(CONSOLE_KEY_TOP, CONSOLE_KEY_HEIGHT));
-                    // The bottom row, as on a phone, with what commands and paths use most.
-                    let row = Rect { x: 0, y: CONSOLE_KEY_TOP + 4 * CONSOLE_KEY_HEIGHT, width: WIDTH, height: CONSOLE_KEY_HEIGHT };
-                    let symbols = if self.layer == Layer::Symbols { "abc" } else { "123" };
-                    let keys = [
-                        (66, symbols, Press::SwitchSymbols),
-                        (78, "LAST", Press::LastCommand),
-                        (54, "/", Press::Key('/')),
-                        (54, "-", Press::Key('-')),
-                        (144, "SPACE", Press::Key(' ')),
-                        (54, ".", Press::Key('.')),
-                        (90, "RUN", Press::Run),
-                    ];
-                    let mut x = 0;
-                    for (width, label, press) in keys {
-                        buttons.push(Button::new(Rect { x, width, ..row }, label, press));
-                        x += width;
-                    }
-                } else {
-                    buttons.push(Button::new(split(BOTTOM_ROW, 2, 0), "UP", Press::ScrollUp));
-                    buttons.push(Button::new(split(BOTTOM_ROW, 2, 1), "DOWN", Press::ScrollDown));
-                }
-                buttons
-            }
+            Page::Console => self.console_buttons(),
             Page::Camera => {
                 let mut live = Button::new(split(BOTTOM_ROW, 4, 2), "LIVE", Press::ToggleLive);
                 if self.live.is_some() {
@@ -676,6 +617,58 @@ impl Ui {
                 Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home),
             ],
         }
+    }
+
+    fn console_buttons(&self) -> Vec<Button> {
+        let toggle = if self.console_keys { "HIDE" } else { "KEYS" };
+        let mut buttons = vec![
+            Button::new(split(CONSOLE_BAR, 2, 0), toggle, Press::ToggleConsoleKeys),
+            Button::new(split(CONSOLE_BAR, 2, 1), "BACK", Press::Home),
+        ];
+        if !self.console_keys {
+            return buttons;
+        }
+        let row = |index: u32| Rect {
+            x: 0,
+            y: TERMINAL_KEYS_TOP + index * TERMINAL_KEY_HEIGHT,
+            width: WIDTH,
+            height: TERMINAL_KEY_HEIGHT,
+        };
+        // The arrows as characters, since the font is ASCII. Up brings back earlier
+        // commands, as the shell keeps them.
+        let special = [
+            ("CTRL", Press::Control),
+            ("ESC", Press::Escape),
+            ("TAB", Press::Tab),
+            ("<", Press::Arrow(b'D')),
+            ("^", Press::Arrow(b'A')),
+            ("v", Press::Arrow(b'B')),
+            (">", Press::Arrow(b'C')),
+        ];
+        for (index, (label, press)) in special.into_iter().enumerate() {
+            let mut button = Button { scale: TEXT_SMALL, ..Button::new(split(row(0), 7, index as u32), label, press) };
+            if press == Press::Control && self.control {
+                button.color = PRESSED;
+            }
+            buttons.push(button);
+        }
+        buttons.extend(self.key_rows(row(1).y, TERMINAL_KEY_HEIGHT));
+        // The bottom row, as on a phone, with what commands and paths use most.
+        let symbols = if self.layer == Layer::Symbols { "abc" } else { "123" };
+        let keys = [
+            (66, symbols, Press::SwitchSymbols),
+            (54, "/", Press::Key('/')),
+            (54, "-", Press::Key('-')),
+            (186, "SPACE", Press::Key(' ')),
+            (54, ".", Press::Key('.')),
+            (126, "ENTER", Press::Enter),
+        ];
+        let mut x = 0;
+        for (width, label, press) in keys {
+            buttons.push(Button::new(Rect { x, width, ..row(5) }, label, press));
+            x += width;
+        }
+        buttons
     }
 
     fn keyboard_buttons(&self) -> Vec<Button> {
@@ -767,7 +760,8 @@ impl Ui {
             canvas.fill(button.area.inset(2), color);
             canvas.draw_text_centered(button.area, button.scale, &button.label, FOREGROUND);
         }
-        if !self.message.is_empty() && self.page != Page::Home {
+        // The console has no message line: its text starts under the title.
+        if !self.message.is_empty() && !matches!(self.page, Page::Home | Page::Console) {
             let y = if self.page == Page::Keyboard { KEYBOARD_MESSAGE_Y } else { MESSAGE_Y };
             canvas.draw_text(MARGIN, y, TEXT_SMALL, &fit(&self.message, WIDTH - 2 * MARGIN, TEXT_SMALL), ACCENT);
         }
@@ -801,34 +795,30 @@ impl Ui {
 
     fn render_console(&self, canvas: &mut Canvas) {
         title(canvas, "CONSOLE");
-        let rows = self.console_rows();
-        let lines = wrap(&self.console, CONSOLE_COLUMNS);
+        let rows = self.terminal.rows();
+        let height = rows as u32 * TERMINAL_LINE + 8;
+        canvas.fill(Rect { x: 0, y: TERMINAL_TOP - 6, width: WIDTH, height }, PANEL);
+        let lines = self.terminal.lines();
         let end = lines.len().saturating_sub(self.console_scroll);
         let start = end.saturating_sub(rows);
-        let height = rows as u32 * CONSOLE_LINE + 8;
-        canvas.fill(Rect { x: 0, y: CONSOLE_TOP - 4, width: WIDTH, height }, PANEL);
-        if lines.is_empty() {
-            canvas.draw_text(MARGIN, CONSOLE_TOP, TEXT_SMALL, "Type a command and RUN.", MUTED);
-            canvas.draw_text(MARGIN, CONSOLE_TOP + CONSOLE_LINE, TEXT_SMALL, "help lists them.", MUTED);
-        }
         for (index, line) in lines[start..end].iter().enumerate() {
-            let color = if line.starts_with(CONSOLE_PROMPT) { ACCENT } else { FOREGROUND };
-            canvas.draw_text(MARGIN, CONSOLE_TOP + index as u32 * CONSOLE_LINE, TEXT_SMALL, line, color);
+            let text: String = line.iter().collect();
+            canvas.draw_text(TERMINAL_LEFT, TERMINAL_TOP + index as u32 * TERMINAL_LINE, TEXT_SMALL, &text, FOREGROUND);
+        }
+        // The cursor, as a bar under its character, while it is in view.
+        let (row, column) = self.terminal.cursor();
+        if (start..end).contains(&row) {
+            let x = TERMINAL_LEFT + column as u32 * CHAR_WIDTH * TEXT_SMALL;
+            let y = TERMINAL_TOP + (row - start) as u32 * TERMINAL_LINE + CHAR_HEIGHT * TEXT_SMALL + 1;
+            canvas.fill(Rect { x, y, width: (CHAR_WIDTH - 1) * TEXT_SMALL, height: 2 }, ACCENT);
         }
         if self.console_scroll > 0 {
-            // At the right of the message line; a message is short while output waits.
+            // At the top right of the text, on a bar of its own.
             let text = format!("{} lines up", self.console_scroll);
-            let x = WIDTH - MARGIN - text.len() as u32 * CHAR_WIDTH * TEXT_SMALL;
-            canvas.draw_text(x, MESSAGE_Y, TEXT_SMALL, &text, MUTED);
-        }
-        if self.console_keys {
-            // The end of the line being typed, then a cursor.
-            let shown = CONSOLE_COLUMNS.saturating_sub(3);
-            let characters: Vec<char> = self.command.chars().collect();
-            let tail: String = characters[characters.len().saturating_sub(shown)..].iter().collect();
-            canvas.fill(CONSOLE_INPUT.inset(2), BUTTON);
-            let y = CONSOLE_INPUT.y + (CONSOLE_INPUT.height - CHAR_HEIGHT * TEXT_SMALL) / 2;
-            canvas.draw_text(MARGIN, y, TEXT_SMALL, &format!("> {tail}_"), FOREGROUND);
+            let width = text.len() as u32 * CHAR_WIDTH * TEXT_SMALL + 12;
+            let area = Rect { x: WIDTH - width, y: TERMINAL_TOP - 6, width, height: TERMINAL_LINE + 4 };
+            canvas.fill(area, BUTTON);
+            canvas.draw_text(area.x + 6, TERMINAL_TOP, TEXT_SMALL, &text, ACCENT);
         }
     }
 
@@ -1283,100 +1273,118 @@ mod tests {
         assert_eq!(ui.page, Page::Home);
     }
 
-    #[test]
-    fn console_runs_typed_commands_and_shows_output() {
-        let mut ui = Ui::default();
-        assert!(tap_button(&mut ui, Press::OpenConsole).is_none());
-        assert_eq!(ui.page, Page::Console);
-        // An empty line runs nothing.
-        assert!(tap_button(&mut ui, Press::Run).is_none());
-        type_text(&mut ui, "ls /data");
-        assert_eq!(ui.command, "ls /data");
-        assert!(ui.typed.is_empty(), "the passphrase is separate");
-        match tap_button(&mut ui, Press::Run) {
-            Some(Request::Console(line)) => assert_eq!(line, "ls /data"),
-            _ => panic!("expected a console request"),
+    /// The bytes of a request for the shell, or nothing.
+    fn input(request: Option<Request>) -> Vec<u8> {
+        match request {
+            Some(Request::TerminalInput(bytes)) => bytes,
+            _ => Vec::new(),
         }
-        assert!(ui.command.is_empty());
-        assert_eq!(ui.message, "Running...");
-        ui.add_console_output("j2\nlog\tdir\n\u{1b}[0m");
-        assert!(ui.message.is_empty());
-        assert_eq!(ui.console, ["j2> ls /data", "j2", "log    dir", "?[0m"]);
-
-        // LAST goes back through earlier commands, then starts again.
-        type_text(&mut ui, "wifi");
-        tap_button(&mut ui, Press::Run);
-        tap_button(&mut ui, Press::Delete);
-        tap_button(&mut ui, Press::LastCommand);
-        assert_eq!(ui.command, "wifi");
-        tap_button(&mut ui, Press::LastCommand);
-        assert_eq!(ui.command, "ls /data");
-        tap_button(&mut ui, Press::LastCommand);
-        assert_eq!(ui.command, "wifi");
-        tap_button(&mut ui, Press::Delete);
-        assert_eq!(ui.command, "wif");
-
-        // The screen turning off forgets it all, since output can hold a password.
-        ui.reset();
-        assert!(ui.console.is_empty() && ui.history.is_empty() && ui.command.is_empty());
     }
 
     #[test]
-    fn console_output_scrolls_and_is_limited() {
-        let mut ui = Ui { page: Page::Console, ..Ui::default() };
-        let text: String = (0..100).map(|index| format!("line {index}\n")).collect();
-        ui.add_console_output(&text);
-        tap_button(&mut ui, Press::ToggleConsoleKeys);
-        assert!(!ui.console_keys);
-        let rows = ui.console_rows();
-        tap_button(&mut ui, Press::ScrollDown);
-        assert_eq!(ui.message, "At the newest line");
-        tap_button(&mut ui, Press::ScrollUp);
-        assert_eq!(ui.console_scroll, rows - 1);
-        assert!(ui.message.is_empty());
-        for _ in 0..20 {
-            tap_button(&mut ui, Press::ScrollUp);
+    fn console_sends_keys_to_the_shell() {
+        let mut ui = Ui::default();
+        match tap_button(&mut ui, Press::OpenConsole) {
+            Some(Request::TerminalSize { columns, rows }) => assert_eq!((columns, rows), (44, 32)),
+            _ => panic!("opening the console starts the shell at its size"),
         }
-        assert_eq!(ui.console_scroll, 100 - rows, "stops at the first line");
-        assert_eq!(ui.message, "At the first line");
-        tap_button(&mut ui, Press::ScrollDown);
-        assert_eq!(ui.console_scroll, 100 - rows - (rows - 1));
-        // New output shows the end again.
-        ui.add_console_output("more");
+        assert_eq!(ui.page, Page::Console);
+        let mut sent = Vec::new();
+        for character in "ls /data".chars() {
+            sent.extend(input(tap_button(&mut ui, Press::Key(character))));
+        }
+        sent.extend(input(tap_button(&mut ui, Press::Enter)));
+        assert_eq!(sent, b"ls /data\r");
+        assert!(ui.typed.is_empty(), "the passphrase is separate");
+        // CTRL applies to the next key only, which is how Ctrl-C is typed.
+        assert!(tap_button(&mut ui, Press::Control).is_none());
+        assert_eq!(input(tap_button(&mut ui, Press::Key('c'))), [3]);
+        assert_eq!(input(tap_button(&mut ui, Press::Key('c'))), b"c");
+        assert_eq!(input(tap_button(&mut ui, Press::Arrow(b'A'))), b"\x1b[A");
+        assert_eq!(input(tap_button(&mut ui, Press::Delete)), [0x7F]);
+        assert_eq!(input(tap_button(&mut ui, Press::Tab)), b"\t");
+        assert_eq!(input(tap_button(&mut ui, Press::Escape)), [0x1B]);
+
+        // Output shows on the page, and stays when the screen turns off, because the
+        // shell keeps running.
+        ui.terminal_output(b"# ls /data\r\nalpine  j2\r\n# ");
+        assert_eq!(ui.terminal.lines()[1].iter().collect::<String>(), "alpine  j2");
+        ui.reset();
+        assert_eq!(ui.page, Page::Home);
+        assert_eq!(ui.terminal.lines().len(), 3);
+        // The init's own notes, such as that the shell ended, go on a line of their own.
+        ui.terminal_note("[ended]");
+        assert_eq!(ui.terminal.lines()[3].iter().collect::<String>(), "[ended]");
+        assert_eq!(ui.terminal_dimensions(), (44, 32));
+    }
+
+    #[test]
+    fn console_hides_its_keys_for_more_lines() {
+        let mut ui = Ui { page: Page::Console, ..Ui::default() };
+        match tap_button(&mut ui, Press::ToggleConsoleKeys) {
+            Some(Request::TerminalSize { columns, rows }) => assert_eq!((columns, rows), (44, 48)),
+            _ => panic!("the shell is told the new size"),
+        }
+        assert!(ui.buttons().iter().all(|button| !matches!(button.press, Press::Key(_))));
+        assert!(matches!(tap_button(&mut ui, Press::ToggleConsoleKeys), Some(Request::TerminalSize { rows: 32, .. })));
+    }
+
+    #[test]
+    fn dragging_the_console_scrolls_back() {
+        let mut ui = Ui { page: Page::Console, ..Ui::default() };
+        let text: String = (0..100).map(|index| format!("line {index}\r\n")).collect();
+        ui.terminal_output(text.as_bytes());
+        let rows = ui.terminal.rows();
+        // Pulling the text down 10 lines shows earlier ones.
+        let top = TERMINAL_TOP as i32 + 20;
+        for y in [top, top + 90, top + 10 * TERMINAL_LINE as i32] {
+            assert!(ui.touch(Some((200, y))).is_none());
+        }
+        assert!(ui.touch(None).is_none(), "a drag presses nothing");
+        assert_eq!(ui.console_scroll, 10);
+        // New output keeps the same lines in view.
+        ui.terminal_output(b"more\r\n");
+        assert_eq!(ui.console_scroll, 11);
+        // It stops at the first line.
+        for _ in 0..2 {
+            ui.touch(Some((200, top)));
+            ui.touch(Some((200, HEIGHT as i32 - 1)));
+            ui.touch(None);
+        }
+        assert_eq!(ui.console_scroll, ui.terminal.lines().len() - rows);
+        // Typing goes back to the end.
+        tap_button(&mut ui, Press::Key('x'));
         assert_eq!(ui.console_scroll, 0);
-        // Long lines wrap; old lines are dropped past the limit.
-        let long = "x".repeat(CONSOLE_COLUMNS * 2 + 1);
-        assert_eq!(wrap(&[long, String::new()], CONSOLE_COLUMNS).len(), 4);
-        let text = ["  info                  device report".to_string()];
-        assert_eq!(wrap(&text, 20), ["  info", "device report"]);
-        let text = ["  info      show kernel, SoC and memory".to_string()];
-        assert_eq!(wrap(&text, 20), ["  info      show", "kernel, SoC and", "memory"]);
-        assert_eq!(wrap(&["  abcdefghij".to_string()], 6), ["  abcd", "efghij"]);
-        ui.add_console_output(&"y\n".repeat(CONSOLE_KEEP + 5));
-        assert_eq!(ui.console.len(), CONSOLE_KEEP);
-        // Both layouts render, with the output scrolled and not.
+        // A drag that starts on a key does not scroll.
+        ui.touch(Some((10, TERMINAL_KEYS_TOP as i32 + 10)));
+        ui.touch(Some((10, TERMINAL_TOP as i32)));
+        ui.touch(None);
+        assert_eq!(ui.console_scroll, 0);
+        // Both layouts render, scrolled and not.
         use crate::display::tests::j2_format;
         let mut canvas = Canvas::new(j2_format());
         ui.console_scroll = 3;
         ui.render(&mut canvas, &Status::default());
         tap_button(&mut ui, Press::ToggleConsoleKeys);
-        ui.command = "z".repeat(COMMAND_LIMIT);
+        ui.console_scroll = 0;
         ui.render(&mut canvas, &Status::default());
     }
 
     #[test]
-    fn console_layout_fits_between_message_and_keyboard() {
-        assert!(CONSOLE_TOP - 4 > MESSAGE_Y + CHAR_HEIGHT * TEXT_SMALL);
-        let ui = Ui { page: Page::Console, ..Ui::default() };
-        assert!(CONSOLE_TOP + ui.console_rows() as u32 * CONSOLE_LINE + 4 <= CONSOLE_INPUT.y);
-        assert!(CONSOLE_INPUT.y + CONSOLE_INPUT.height <= CONSOLE_KEY_TOP);
-        assert_eq!((ui.console_rows(), CONSOLE_COLUMNS), (27, 42));
-        // The buttons beside the title leave it alone and end above the message.
+    fn console_layout_fits_between_the_title_and_the_keyboard() {
+        // The text starts under the buttons beside the title, which leave it alone.
         assert!(CONSOLE_BAR.x > MARGIN + "CONSOLE".len() as u32 * CHAR_WIDTH * TEXT_LARGE);
-        assert!(CONSOLE_BAR.y + CONSOLE_BAR.height < MESSAGE_Y);
-        let ui = Ui { page: Page::Console, console_keys: false, ..Ui::default() };
-        assert!(CONSOLE_TOP + ui.console_rows() as u32 * CONSOLE_LINE + 4 <= BOTTOM_ROW.y);
-        assert_eq!(ui.console_rows(), 40);
+        assert!(CONSOLE_BAR.y + CONSOLE_BAR.height <= TERMINAL_TOP - 6);
+        for keys in [true, false] {
+            let rows = terminal_rows(keys);
+            let bottom = if keys { TERMINAL_KEYS_TOP } else { HEIGHT };
+            assert!(TERMINAL_TOP - 6 + rows as u32 * TERMINAL_LINE + 8 <= bottom);
+        }
+        assert_eq!(TERMINAL_LEFT * 2 + TERMINAL_COLUMNS as u32 * CHAR_WIDTH * TEXT_SMALL, WIDTH);
+        // The bottom row of keys fills the width.
+        let ui = Ui { page: Page::Console, ..Ui::default() };
+        let enter = ui.buttons().into_iter().find(|button| button.press == Press::Enter).unwrap().area;
+        assert_eq!((enter.x + enter.width, enter.y + enter.height), (WIDTH, HEIGHT));
     }
 
     #[test]
@@ -1384,12 +1392,13 @@ mod tests {
         for page in [Page::Keyboard, Page::Console] {
             let mut ui = Ui { page, ..Ui::default() };
             assert!(ui.buttons().iter().any(|button| button.press == Press::Key('7')), "{page:?}");
+            let mut sent = Vec::new();
             tap_button(&mut ui, Press::Shift);
             assert_eq!(ui.layer, Layer::Upper);
-            tap_button(&mut ui, Press::Key('A'));
-            tap_button(&mut ui, Press::Key('b'));
-            tap_button(&mut ui, Press::Key('1'));
-            let typed = if page == Page::Console { &ui.command } else { &ui.typed };
+            for key in "Ab1".chars() {
+                sent.extend(input(tap_button(&mut ui, Press::Key(key))));
+            }
+            let typed = if page == Page::Console { String::from_utf8(sent).unwrap() } else { ui.typed.clone() };
             assert_eq!(typed, "Ab1", "{page:?}");
             // One symbol layer, and SHIFT is not on it.
             tap_button(&mut ui, Press::SwitchSymbols);
@@ -1399,10 +1408,11 @@ mod tests {
         }
         // The console's bottom row types a path without leaving the letters.
         let mut ui = Ui { page: Page::Console, ..Ui::default() };
+        let mut sent = Vec::new();
         for character in "ls /data/j2-x.log".chars() {
             assert_eq!(ui.layer, Layer::Lower);
-            tap_button(&mut ui, Press::Key(character));
+            sent.extend(input(tap_button(&mut ui, Press::Key(character))));
         }
-        assert_eq!(ui.command, "ls /data/j2-x.log");
+        assert_eq!(sent, b"ls /data/j2-x.log");
     }
 }

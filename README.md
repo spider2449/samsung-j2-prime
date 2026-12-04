@@ -147,7 +147,7 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
 `sh LINE`, `wifi`, `wifi join`, `wifi forget`, `dhcp`, `alpine LINE`,
-`recv NEW_FILE PORT`, `screen on|off`, `ui tap X Y`, `reboot [download|recovery]`,
+`recv NEW_FILE PORT`, `screen on|off`, `ui tap X Y`, `ui drag X1 Y1 X2 Y2`, `reboot [download|recovery]`,
 `poweroff`.
 
 ## Touch panel
@@ -168,7 +168,7 @@ five fit:
   do what `bluetooth on` and `bluetooth off` do, keeping the choice. From
   amazing-a32-os at d617ab7.
 - CAMERA takes photos and shows live video; see "Camera page on the panel".
-- CONSOLE runs the serial console's commands; see "Console page" below.
+- CONSOLE is a terminal with Alpine's shell; see "Console page" below.
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
 
 Restarting, powering off and forgetting each ask first, with the confirming button
@@ -182,7 +182,8 @@ touch or the power key turns it on, and the touch that wakes it presses nothing.
 a finger moves, the page is redrawn at most 25 times a second. Charger mode keeps its
 own page and does not read the touch screen.
 
-`ui tap X Y` on the console acts like a finger at a position, and
+`ui tap X Y` on the console acts like a finger at a position, `ui drag X1 Y1 X2 Y2`
+moves one in ten steps, and
 
 ```powershell
 scripts/screenshot.ps1 -OutFile screen.png
@@ -212,27 +213,43 @@ the signal and a name or kind, such as `-67  LYWSD03MMC` and `-78  Apple Find My
 
 ### Console page
 
-Ported from amazing-a32-os d7253a7. The CONSOLE page runs the serial console's
-commands (`help` lists them), typed with an on-screen keyboard shorter than the
-passphrase one (54 px keys instead of 76): RUN runs the line and LAST brings back
-earlier ones (up to 20). HIDE and BACK sit beside the title; HIDE hides the keyboard
-to show 40 lines of 42 characters instead of 27, with UP and DOWN to scroll (they say
-so when there is nothing further), and KEYS brings it back. Long lines wrap at spaces.
+The CONSOLE page is a terminal with Alpine's login shell (`/bin/sh -l` in the
+chroot, as root, `TERM=vt100`) on a pseudo-terminal, 44 columns wide, ported from
+amazing-a32-os 07fa8f1. The init's own commands stay on the USB serial console (and
+`sh` and `alpine` there). A small terminal emulator (`src/terminal.rs`) handles what
+a shell and line-based programs use: CR, LF, backspace, tab, cursor moves and erasing;
+colors are dropped and characters other than ASCII show as `?`. Full-screen programs
+such as `vi` or `top` will not draw properly yet (amazing-a32-os d4aa409 is next).
+
+Dragging the text with a finger scrolls back through the last 3000 lines, a tag at
+the top right says how far, and typing returns to the end. HIDE and BACK sit beside
+the title. The keyboard is six rows of 48 px keys: CTRL (for the next key, so CTRL
+then `c` is Ctrl-C), ESC, TAB and the four arrows; the digits; three rows of letters
+with SHIFT and DEL; and 123, `/`, `-`, SPACE, `.` and ENTER. The up arrow brings back
+earlier commands from the shell's history, in place of the old LAST key. HIDE shows
+48 lines instead of 32 and tells the shell the new size.
 
 Both keyboards are laid out like a phone keyboard (amazing-a32-os 08defcb): a row of
 digits, three rows of letters with SHIFT and DEL beside the last, and 123 for one
 layer holding every other printable character. SHIFT applies to the next key only.
-The console's bottom row is 123, LAST, `/`, `-`, SPACE, `.` and RUN, so most
-commands and paths need no layer switch. This came from the user testing the first
-console keyboard, which needed a switch for every digit, `/` or `-`.
+The console's bottom row has `/`, `-` and `.` so that most commands and paths need
+no layer switch. This came from the user testing the first console keyboard, which
+needed a switch for every digit, `/` or `-`; the user also asked for compact keys.
 
-Tested from flash on 2026-12-05 by the user, by hand: commands with their output, the
-smaller keyboard, HIDE with UP and DOWN, and then the phone-style keyboard, all OK. A command runs on the panel's worker thread, so the screen keeps answering,
-but the next request (a scan, a photo) waits for it; `sh` and `alpine` lines that
-do not end hold it up the same way. Only the command's name is logged, since the rest
-can be a password. Turning the screen off clears the commands and output, and output
-that arrives while it is off is dropped. Anyone holding the phone can therefore run
-commands as root, as the USB serial console already allows.
+The shell starts when the page first opens and keeps running when the page or the
+screen closes, so earlier output stays for scrolling back. After `exit` the page says
+so, and the next key starts a new shell. Output does not keep the screen on. Nothing
+typed is logged. Anyone holding the phone can run commands as root, as the USB serial
+console already allows.
+
+Tested from flash on 2026-12-05 with `ui tap`, `ui drag` and screenshots: the shell
+started as the page opened (`j2:/#` prompt), `dmesg` printed and wrapped at 44
+columns, a 300 px drag scrolled back 16 lines, the up arrow brought back `dmesg`,
+CTRL then `c` cancelled it (`^C`), and HIDE showed 48 lines with KEYS to return.
+
+The first CONSOLE page (amazing-a32-os d7253a7, which ran the serial console's
+commands) was tested from flash on 2026-12-05 by the user, with the smaller and then
+the phone-style keyboard.
 
 The framebuffer is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages
 in rows of 544 pixels (stride 2176). The backlight is 0 under this init, so the init
