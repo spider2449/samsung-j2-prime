@@ -609,8 +609,18 @@ once, while the MIPI analog registers, the GPIO pad registers and the ISP's
 Android's preview, belong to the connectivity chip (GPS tagging), not the camera.
 
 First photos (2026-11-29): front 966x1288, upright; rear 1228x1632, out of focus
-because the autofocus driver (`MAINAF`) is not used yet. Both look grey with a
-green and magenta cast: there is no black level subtraction or white balance yet.
+because the autofocus driver (`MAINAF`) is not used yet. Both looked grey with a
+green and magenta cast.
+
+Two causes, from the J2's own kernel sources (Samsung `grandppltedx`,
+`imgsensor/src/mt6735`): the front S5K5E3YX sends green first (`RAW_Gr`, so
+Gr R / B Gb), while the rear IMX219 sends red first (`RAW_R`). Neither driver
+changes the sensor's mirror or flip (IMX219 0x0172, S5K5E3YX 0x0101), so those
+orders hold. Neither frame had its black level taken off either. `develop()` now
+reads each camera's order and subtracts a pedestal of 64 (10-bit) before the gray
+world balance. Tested from flash on 2026-12-04 in a dim room lit by a warm lamp:
+both photos have black shadows and natural colors (a brown wardrobe, grey
+clothes, a warm white lamp). The rear one is grainy at 8x gain and still out of focus.
 
 Debug commands: `camera probe rear|front [PIN]` sets each list index and opens it,
 sampling the clocks, pins and supplies through the open; `camera mclk rear|front`

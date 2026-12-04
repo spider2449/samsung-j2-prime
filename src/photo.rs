@@ -1,7 +1,8 @@
 //! Turns raw camera frames into JPEG photos, and computes the next exposure.
 //!
-//! The ISP writes Bayer RAW10 frames packed least significant bit first, with
-//! red at the top left (R Gr / Gb B). Each 2x2 quad becomes one RGB pixel, so a
+//! The ISP writes Bayer RAW10 frames packed least significant bit first, in the
+//! sensor's color order (`Bayer`), and the sensor's black level is taken off
+//! first. Each 2x2 quad becomes one RGB pixel, so a
 //! photo has half the sensor's width and height, with less noise than a full
 //! demosaic and no interpolation artifacts. White balance assumes the scene is
 //! gray on average, levels are stretched so bright parts reach near white, and
@@ -101,8 +102,45 @@ pub enum Rotation {
     Clockwise270,
 }
 
+/// Color of a frame's first two pixels on its first two lines, as the kernel's
+/// sensor drivers give it (`sensor_output_dataformat`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum Bayer {
+    /// R Gr / Gb B
+    Rggb,
+    /// Gr R / B Gb
+    Grbg,
+    /// Gb B / R Gr
+    Gbrg,
+    /// B Gb / Gr R
+    Bggr,
+}
+
+impl Bayer {
+    /// Where red, the two greens and blue sit in a quad read top left, top
+    /// right, bottom left, bottom right.
+    fn positions(self) -> [usize; 4] {
+        match self {
+            Bayer::Rggb => [0, 1, 2, 3],
+            Bayer::Grbg => [1, 0, 3, 2],
+            Bayer::Gbrg => [2, 0, 3, 1],
+            Bayer::Bggr => [3, 1, 2, 0],
+        }
+    }
+}
+
+/// How to read a sensor's raw frames.
+#[derive(Clone, Copy, Debug)]
+pub struct RawFormat {
+    pub bayer: Bayer,
+    /// The sensor's pedestal, what dark pixels read, in 10-bit levels.
+    pub black: u16,
+}
+
 /// Develops a raw frame into an RGB image of half its width and height.
-pub fn develop(raw: &[u8], stride: usize, width: usize, height: usize, rotation: Rotation) -> Rgb {
+pub fn develop(raw: &[u8], stride: usize, width: usize, height: usize, format: RawFormat, rotation: Rotation) -> Rgb {
+    let [r_at, g1_at, g2_at, b_at] = format.bayer.positions();
     let (qw, qh) = (width / 2, height / 2);
     let mut quads = vec![[0u16; 3]; qw * qh];
     let (mut top, mut bottom) = (Vec::with_capacity(width), Vec::with_capacity(width));
@@ -116,9 +154,9 @@ pub fn develop(raw: &[u8], stride: usize, width: usize, height: usize, rotation:
         unpack_line(a, width, &mut top);
         unpack_line(b, width, &mut bottom);
         for qx in 0..qw.min(top.len() / 2).min(bottom.len() / 2) {
-            let (r, gr) = (top[2 * qx], top[2 * qx + 1]);
-            let (gb, b) = (bottom[2 * qx], bottom[2 * qx + 1]);
-            quads[qy * qw + qx] = [r, (gr + gb) / 2, b];
+            let quad = [top[2 * qx], top[2 * qx + 1], bottom[2 * qx], bottom[2 * qx + 1]]
+                .map(|value| value.saturating_sub(format.black));
+            quads[qy * qw + qx] = [quad[r_at], (quad[g1_at] + quad[g2_at]) / 2, quad[b_at]];
         }
     }
 
@@ -605,12 +643,41 @@ mod tests {
         let top = pack_lsb(&[100, 100, 900, 900]);
         let bottom = pack_lsb(&[100, 100, 900, 900]);
         let raw = [top, bottom].concat();
-        let image = develop(&raw, 5, 4, 2, Rotation::None);
+        let format = RawFormat { bayer: Bayer::Rggb, black: 64 };
+        let image = develop(&raw, 5, 4, 2, format, Rotation::None);
         assert_eq!((image.width, image.height), (2, 1));
         assert!(image.data[0] < image.data[3]);
-        let turned = develop(&raw, 5, 4, 2, Rotation::Clockwise90);
+        let turned = develop(&raw, 5, 4, 2, format, Rotation::Clockwise90);
         assert_eq!((turned.width, turned.height), (1, 2));
         assert!(turned.data[0] < turned.data[3]); // left quad is now on top
+    }
+
+    #[test]
+    fn develops_each_bayer_order() {
+        // Four quads, red, green, gray and blue patches, laid out in each
+        // order on a pedestal of 64.
+        for (bayer, layout) in [
+            (Bayer::Rggb, [0, 1, 2, 3]),
+            (Bayer::Grbg, [1, 0, 3, 2]),
+            (Bayer::Gbrg, [2, 0, 3, 1]),
+            (Bayer::Bggr, [3, 1, 2, 0]),
+        ] {
+            let (mut top, mut bottom) = (Vec::new(), Vec::new());
+            for [r, g, b] in [[600u16, 100, 100], [100, 600, 100], [350, 350, 350], [100, 100, 600]] {
+                let mut quad = [0u16; 4];
+                for (value, at) in [r, g, g, b].into_iter().zip(layout) {
+                    quad[at] = value + 64;
+                }
+                top.extend_from_slice(&quad[..2]);
+                bottom.extend_from_slice(&quad[2..]);
+            }
+            let raw = [pack_lsb(&top), pack_lsb(&bottom)].concat();
+            let image = develop(&raw, 10, 8, 2, RawFormat { bayer, black: 64 }, Rotation::None);
+            let (red, green, gray) = (&image.data[0..3], &image.data[3..6], &image.data[6..9]);
+            assert!(red[0] > red[1] && red[0] > red[2], "{bayer:?} red patch {red:?}");
+            assert!(green[1] > green[0] && green[1] > green[2], "{bayer:?} green patch {green:?}");
+            assert_eq!(gray[0], gray[2], "{bayer:?} gray patch {gray:?}");
+        }
     }
 
     #[test]

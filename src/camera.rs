@@ -13,7 +13,7 @@
 //! then PAK, then IMGO, taking the pure raw image before any processing, as the HAL
 //! does for a pure raw IMGO port (CamIOPipe::configPipe). One photo at a time.
 
-use crate::photo::{self, Exposure, ExposureLimits, Rotation, UNIT_GAIN};
+use crate::photo::{self, Bayer, Exposure, ExposureLimits, RawFormat, Rotation, UNIT_GAIN};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -141,6 +141,8 @@ pub struct Camera {
     /// MIPI data lanes minus one.
     lanes: u32,
     limits: ExposureLimits,
+    /// Color order and black level of the raw frames.
+    format: RawFormat,
     /// Rotation that gives the stock camera's portrait orientation.
     pub rotation: Rotation,
 }
@@ -163,6 +165,9 @@ pub const REAR: Camera = Camera {
     seninf: 1,
     lanes: 3,
     limits: ExposureLimits { max_shutter: 2500, max_gain: 8 * UNIT_GAIN },
+    // RAW_R in the J2 kernel's imx219mipiraw_Sensor.c, which leaves mirror and
+    // flip (0x0172) at 0; the pedestal is the sensor's default, 0x40.
+    format: RawFormat { bayer: Bayer::Rggb, black: 64 },
     rotation: Rotation::Clockwise90,
 };
 
@@ -175,6 +180,9 @@ pub const FRONT: Camera = Camera {
     seninf: 2,
     lanes: 1,
     limits: ExposureLimits { max_shutter: 1990, max_gain: 8 * UNIT_GAIN },
+    // RAW_Gr in the J2 kernel's s5k5e3yxmipiraw_Sensor.c, which never writes
+    // mirror and flip (0x0101); the RAW10 pedestal is 64.
+    format: RawFormat { bayer: Bayer::Grbg, black: 64 },
     rotation: Rotation::Clockwise270,
 };
 
@@ -216,7 +224,7 @@ pub fn take(camera: &Camera, quality: u32) -> io::Result<Photo> {
         .unwrap_or(Exposure { shutter: camera.limits.max_shutter / 2, gain: 2 * UNIT_GAIN });
     let frame = capture(camera, start)?;
     LAST_EXPOSURE.lock().unwrap_or_else(|p| p.into_inner())[slot] = Some(frame.exposure);
-    let image = photo::develop(&frame.raw, camera.stride(), camera.width, camera.height, camera.rotation);
+    let image = photo::develop(&frame.raw, camera.stride(), camera.width, camera.height, camera.format, camera.rotation);
     let jpeg = photo::encode_jpeg(&image, quality);
     Ok(Photo {
         jpeg,
