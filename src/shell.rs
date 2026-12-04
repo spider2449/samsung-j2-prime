@@ -43,7 +43,7 @@ const HELP: &str = "commands:
   web password          say whether the web cameras have a password
   web password NEW|off  set the password for the web cameras (10 to 64
                         printable characters, no spaces), or turn them off
-  ui tap X Y           act as if the screen were touched at X Y
+  ui tap X Y            act as if the screen were touched at X Y
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -99,7 +99,8 @@ pub fn run(input: impl BufRead, mut out: impl Write, platform: &impl Platform) -
     Ok(())
 }
 
-fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Result<()> {
+/// Runs one line, writing its output and any error to `out`. Fails only if `out` does.
+pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io::Result<()> {
     let (command, rest) = line.split_once(' ').map_or((line, ""), |(c, r)| (c, r.trim()));
     match (command, rest) {
         ("", _) => Ok(()),

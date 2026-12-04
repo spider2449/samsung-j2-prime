@@ -732,6 +732,8 @@ enum PanelInput {
     /// The live view with this number has a new frame waiting, or ended and why.
     LiveFrame(u32),
     LiveEnded(u32, String),
+    /// Output of a command run from the console page.
+    Console(String),
 }
 
 /// Live video on the panel ends after this long; LIVE starts it again. Frames keep
@@ -1191,6 +1193,12 @@ fn run_status_screen() -> io::Result<()> {
                         last_use = Instant::now();
                         panel.set_photo(&image);
                     }
+                    // Dropped if the screen went dark meanwhile, like what was typed.
+                    PanelInput::Console(output) if SCREEN_ON.load(Ordering::Acquire) => {
+                        last_use = Instant::now();
+                        panel.add_console_output(&output);
+                    }
+                    PanelInput::Console(_) => {}
                     // Frames from a view already stopped or replaced are dropped.
                     PanelInput::LiveFrame(number) => {
                         let Some(view) = live.as_mut().filter(|view| view.number == number) else { continue };
@@ -1299,6 +1307,18 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                 }
                 Err(err) => say(format!("Photo failed: {err}")),
             },
+            Request::Console(line) => {
+                // Only the command name is logged: the rest can hold a password.
+                let name = line.split_whitespace().next().unwrap_or_default();
+                log(&format!("panel: console runs {name}"));
+                let mut output = Vec::new();
+                let _ = shell::execute(&line, &mut output, &KernelPlatform);
+                if output.is_empty() {
+                    output.extend_from_slice(b"(no output)
+");
+                }
+                send_to_panel(PanelInput::Console(String::from_utf8_lossy(&output).into_owned()));
+            }
             Request::Bluetooth(on) => match KernelPlatform.bluetooth(Some(on)) {
                 Ok(report) => say(report.lines().next().unwrap_or_default().to_string()),
                 Err(err) => say(format!("Bluetooth failed: {err}")),

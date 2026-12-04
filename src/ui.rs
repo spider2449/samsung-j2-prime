@@ -35,8 +35,10 @@ const NETWORK_ROW_TOP: u32 = 124;
 const NETWORK_ROW_STEP: u32 = 88;
 const NETWORK_ROW_HEIGHT: u32 = 70;
 const KEY_WIDTH: u32 = WIDTH / 10;
-const KEY_TOP: u32 = 500;
-const KEY_HEIGHT: u32 = 88;
+const KEY_TOP: u32 = 460;
+const KEY_HEIGHT: u32 = 76;
+/// SHIFT and DEL beside the last row of letters take the room of one and a half keys.
+const KEY_SIDE: u32 = KEY_WIDTH * 3 / 2;
 const PASSPHRASE_BOX: Rect = Rect { x: MARGIN, y: 160, width: WIDTH - MARGIN * 2, height: 220 };
 const KEYBOARD_MESSAGE_Y: u32 = 410;
 /// Where the camera page shows its photo, between the message and the buttons: a 3:4
@@ -44,11 +46,32 @@ const KEYBOARD_MESSAGE_Y: u32 = 410;
 const PHOTO_AREA: Rect = Rect { x: 0, y: 124, width: WIDTH, height: 720 };
 
 const PASSPHRASE_LIMIT: usize = 63;
+/// The console page: output lines under the message, above the line being typed and
+/// the keyboard, or down to the bottom row with the keyboard hidden. Its keys are
+/// shorter than the passphrase keyboard's, and its other buttons sit beside the
+/// title, to leave more room for output.
+const COMMAND_LIMIT: usize = 200;
+const CONSOLE_KEEP: usize = 2000;
+const CONSOLE_TOP: u32 = 124;
+const CONSOLE_LINE: u32 = 18;
+const CONSOLE_KEY_HEIGHT: u32 = 54;
+const CONSOLE_KEY_TOP: u32 = HEIGHT - 6 - 5 * CONSOLE_KEY_HEIGHT;
+const CONSOLE_INPUT: Rect = Rect { x: 0, y: CONSOLE_KEY_TOP - 56, width: WIDTH, height: 52 };
+/// Right of the title "CONSOLE", which ends at x 228.
+const CONSOLE_BAR: Rect = Rect { x: 294, y: 14, width: WIDTH - MARGIN - 294, height: 60 };
+const CONSOLE_COLUMNS: usize = ((WIDTH - MARGIN * 2) / (CHAR_WIDTH * TEXT_SMALL)) as usize;
+/// Commands kept for LAST.
+const HISTORY_KEEP: usize = 20;
+/// Marks a typed command in the output, as the serial console's prompt does.
+const CONSOLE_PROMPT: &str = "j2> ";
 
-const LOWER: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
-const UPPER: [&str; 3] = ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
-const SYMBOLS: [&str; 3] = ["1234567890", "!@#$%^&*()", "-_=+;:'"];
-const MORE_SYMBOLS: [&str; 3] = ["[]{}<>/\\|~", ",.?\"`", ""];
+// Laid out like a phone keyboard, as in amazing-a32-os 08defcb: digits on top, then
+// three rows of letters, the last between SHIFT and DEL. The symbol layer holds every
+// other printable character; the console's bottom row also has `/`, `-` and `.`,
+// which commands use most.
+const LOWER: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
+const UPPER: [&str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
+const SYMBOLS: [&str; 4] = ["!@#$%^&*()", "-_=+[]{}`~", ";:'\"<>?", "/\\|,."];
 
 /// Work the panel cannot do itself, because it would stop the screen responding.
 pub enum Request {
@@ -65,6 +88,8 @@ pub enum Request {
     /// any live video already shown.
     Live(&'static str),
     StopLive,
+    /// Runs a line as the serial console would.
+    Console(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,16 +97,14 @@ enum Layer {
     Lower,
     Upper,
     Symbols,
-    MoreSymbols,
 }
 
 impl Layer {
-    fn rows(self) -> [&'static str; 3] {
+    fn rows(self) -> [&'static str; 4] {
         match self {
             Layer::Lower => LOWER,
             Layer::Upper => UPPER,
             Layer::Symbols => SYMBOLS,
-            Layer::MoreSymbols => MORE_SYMBOLS,
         }
     }
 }
@@ -97,6 +120,7 @@ enum Page {
     Keyboard,
     Bluetooth,
     Camera,
+    Console,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -126,6 +150,14 @@ enum Press {
     OpenCamera,
     Photo(&'static str),
     ToggleLive,
+    OpenConsole,
+    Run,
+    /// Brings back an earlier command, one further back each time.
+    LastCommand,
+    /// Hides or shows the keyboard, to see more output.
+    ToggleConsoleKeys,
+    ScrollUp,
+    ScrollDown,
 }
 
 struct Button {
@@ -175,6 +207,15 @@ pub struct Ui {
     photo: Option<photo::Rgb>,
     /// The camera showing live video, if any.
     live: Option<&'static str>,
+    /// The console page: the line being typed, earlier commands (newest last) and
+    /// how far LAST has gone back, the output so far, whether the keyboard shows,
+    /// and how many wrapped lines the view is scrolled up from the end.
+    command: String,
+    history: Vec<String>,
+    history_back: usize,
+    console: Vec<String>,
+    console_keys: bool,
+    console_scroll: usize,
 }
 
 impl Default for Ui {
@@ -192,8 +233,40 @@ impl Default for Ui {
             layer: Layer::Lower,
             photo: None,
             live: None,
+            command: String::new(),
+            history: Vec::new(),
+            history_back: 0,
+            console: Vec::new(),
+            console_keys: true,
+            console_scroll: 0,
         }
     }
+}
+
+/// Splits lines into screen lines of at most `columns` characters, at a space
+/// where there is one past the line's indentation, otherwise anywhere.
+fn wrap(lines: &[String], columns: usize) -> Vec<String> {
+    let columns = columns.max(1);
+    let mut out = Vec::new();
+    for line in lines {
+        let mut rest: Vec<char> = line.chars().collect();
+        if rest.is_empty() {
+            out.push(String::new());
+        }
+        while !rest.is_empty() {
+            if rest.len() <= columns {
+                out.push(rest.iter().collect());
+                break;
+            }
+            let indent = rest.iter().take_while(|character| **character == ' ').count();
+            let cut = (indent + 1..=columns).rev().find(|&at| rest[at] == ' ').unwrap_or(columns);
+            out.push(rest[..cut].iter().collect::<String>().trim_end().to_string());
+            // The spaces at the break are not carried to the next line.
+            let next = (cut..rest.len()).find(|&at| rest[at] != ' ').unwrap_or(rest.len());
+            rest.drain(..next);
+        }
+    }
+    out
 }
 
 impl Ui {
@@ -226,6 +299,23 @@ impl Ui {
         self.message = message;
     }
 
+    /// Adds a command's output to the console page and shows its end. Tabs become
+    /// spaces and other characters the font lacks become `?`.
+    pub fn add_console_output(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line
+                .replace('\t', "    ")
+                .chars()
+                .map(|character| if (' '..='~').contains(&character) { character } else { '?' })
+                .collect();
+            self.console.push(line);
+        }
+        let excess = self.console.len().saturating_sub(CONSOLE_KEEP);
+        self.console.drain(..excess);
+        self.console_scroll = 0;
+        self.message.clear();
+    }
+
     /// Back to the home page, without anything typed. Used when the screen turns off,
     /// so that a passphrase does not stay on the panel.
     pub fn reset(&mut self) {
@@ -237,6 +327,26 @@ impl Ui {
         self.photo = None;
         self.live = None;
         self.clear_typed();
+        // Nor console commands and output, which can hold a password.
+        self.command.clear();
+        self.history.clear();
+        self.history_back = 0;
+        self.console.clear();
+        self.console_keys = true;
+        self.console_scroll = 0;
+    }
+
+    /// How many output lines the console page shows now.
+    fn console_rows(&self) -> usize {
+        let bottom = if self.console_keys { CONSOLE_INPUT.y } else { BOTTOM_ROW.y };
+        ((bottom - 8 - CONSOLE_TOP) / CONSOLE_LINE) as usize
+    }
+
+    /// SHIFT applies to one key, as on a phone keyboard.
+    fn release_shift(&mut self) {
+        if self.layer == Layer::Upper {
+            self.layer = Layer::Lower;
+        }
     }
 
     fn clear_typed(&mut self) {
@@ -361,7 +471,17 @@ impl Ui {
                     self.page = Page::Keyboard;
                 }
             }
+            Press::Key(character) if self.page == Page::Console => {
+                self.release_shift();
+                if self.command.len() < COMMAND_LIMIT {
+                    self.command.push(character);
+                }
+            }
+            Press::Delete if self.page == Page::Console => {
+                self.command.pop();
+            }
             Press::Key(character) => {
+                self.release_shift();
                 if self.typed.len() < PASSPHRASE_LIMIT {
                     self.typed.push(character);
                 }
@@ -370,18 +490,60 @@ impl Ui {
             Press::Delete => {
                 self.typed.pop();
             }
+            Press::OpenConsole => self.page = Page::Console,
+            Press::Run => {
+                let line = self.command.trim().to_string();
+                if !line.is_empty() {
+                    self.command.clear();
+                    self.console.push(format!("{CONSOLE_PROMPT}{line}"));
+                    self.console_scroll = 0;
+                    self.history.retain(|earlier| *earlier != line);
+                    self.history.push(line.clone());
+                    let excess = self.history.len().saturating_sub(HISTORY_KEEP);
+                    self.history.drain(..excess);
+                    self.history_back = 0;
+                    self.message = "Running...".to_string();
+                    return Some(Request::Console(line));
+                }
+            }
+            Press::LastCommand => {
+                if !self.history.is_empty() {
+                    self.history_back = self.history_back % self.history.len() + 1;
+                    self.command = self.history[self.history.len() - self.history_back].clone();
+                }
+            }
+            Press::ToggleConsoleKeys => {
+                self.console_keys = !self.console_keys;
+                self.console_scroll = 0;
+            }
+            Press::ScrollUp | Press::ScrollDown => {
+                let rows = self.console_rows();
+                let total = wrap(&self.console, CONSOLE_COLUMNS).len();
+                let page = rows.saturating_sub(1).max(1);
+                let before = self.console_scroll;
+                self.console_scroll = if press == Press::ScrollUp {
+                    (self.console_scroll + page).min(total.saturating_sub(rows))
+                } else {
+                    self.console_scroll.saturating_sub(page)
+                };
+                // Say why nothing moved, such as when all the output fits.
+                self.message = match (self.console_scroll == before, press == Press::ScrollUp) {
+                    (false, _) => String::new(),
+                    (true, true) => "At the first line".to_string(),
+                    (true, false) => "At the newest line".to_string(),
+                };
+            }
             Press::Shift => {
                 self.layer = match self.layer {
                     Layer::Lower => Layer::Upper,
                     Layer::Upper => Layer::Lower,
-                    Layer::Symbols => Layer::MoreSymbols,
-                    Layer::MoreSymbols => Layer::Symbols,
+                    Layer::Symbols => Layer::Symbols,
                 }
             }
             Press::SwitchSymbols => {
                 self.layer = match self.layer {
                     Layer::Lower | Layer::Upper => Layer::Symbols,
-                    Layer::Symbols | Layer::MoreSymbols => Layer::Lower,
+                    Layer::Symbols => Layer::Lower,
                 }
             }
             Press::ToggleShow => self.show_typed = !self.show_typed,
@@ -407,14 +569,52 @@ impl Ui {
 
     fn buttons(&self) -> Vec<Button> {
         match self.page {
-            Page::Home => vec![
-                Button::new(split(BOTTOM_ROW, 4, 0), "WI-FI", Press::OpenNetworks),
-                // Smaller, because nine letters at the normal size are wider than a
-                // quarter of the screen.
-                Button { scale: TEXT_SMALL, ..Button::new(split(BOTTOM_ROW, 4, 1), "BLUETOOTH", Press::OpenBluetooth) },
-                Button::new(split(BOTTOM_ROW, 4, 2), "CAMERA", Press::OpenCamera),
-                Button::new(split(BOTTOM_ROW, 4, 3), "POWER", Press::OpenPower),
-            ],
+            // Five to a row only fit at the small size, and BLUETOOTH not even then.
+            Page::Home => [
+                ("WI-FI", Press::OpenNetworks),
+                ("BLE", Press::OpenBluetooth),
+                ("CAMERA", Press::OpenCamera),
+                ("CONSOLE", Press::OpenConsole),
+                ("POWER", Press::OpenPower),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, press))| Button {
+                scale: TEXT_SMALL,
+                ..Button::new(split(BOTTOM_ROW, 5, index as u32), label, press)
+            })
+            .collect(),
+            Page::Console => {
+                let toggle = if self.console_keys { "HIDE" } else { "KEYS" };
+                let mut buttons = vec![
+                    Button::new(split(CONSOLE_BAR, 2, 0), toggle, Press::ToggleConsoleKeys),
+                    Button::new(split(CONSOLE_BAR, 2, 1), "BACK", Press::Home),
+                ];
+                if self.console_keys {
+                    buttons.extend(self.key_rows(CONSOLE_KEY_TOP, CONSOLE_KEY_HEIGHT));
+                    // The bottom row, as on a phone, with what commands and paths use most.
+                    let row = Rect { x: 0, y: CONSOLE_KEY_TOP + 4 * CONSOLE_KEY_HEIGHT, width: WIDTH, height: CONSOLE_KEY_HEIGHT };
+                    let symbols = if self.layer == Layer::Symbols { "abc" } else { "123" };
+                    let keys = [
+                        (66, symbols, Press::SwitchSymbols),
+                        (78, "LAST", Press::LastCommand),
+                        (54, "/", Press::Key('/')),
+                        (54, "-", Press::Key('-')),
+                        (144, "SPACE", Press::Key(' ')),
+                        (54, ".", Press::Key('.')),
+                        (90, "RUN", Press::Run),
+                    ];
+                    let mut x = 0;
+                    for (width, label, press) in keys {
+                        buttons.push(Button::new(Rect { x, width, ..row }, label, press));
+                        x += width;
+                    }
+                } else {
+                    buttons.push(Button::new(split(BOTTOM_ROW, 2, 0), "UP", Press::ScrollUp));
+                    buttons.push(Button::new(split(BOTTOM_ROW, 2, 1), "DOWN", Press::ScrollDown));
+                }
+                buttons
+            }
             Page::Camera => {
                 let mut live = Button::new(split(BOTTOM_ROW, 4, 2), "LIVE", Press::ToggleLive);
                 if self.live.is_some() {
@@ -479,37 +679,47 @@ impl Ui {
     }
 
     fn keyboard_buttons(&self) -> Vec<Button> {
-        let mut buttons = Vec::new();
-        for (row, keys) in self.layer.rows().iter().enumerate() {
-            let count = keys.chars().count() as u32;
-            let y = KEY_TOP + row as u32 * KEY_HEIGHT;
-            let mut left = (WIDTH - count * KEY_WIDTH) / 2;
-            if row == 2 {
-                let label = match self.layer {
-                    Layer::Lower => "abc",
-                    Layer::Upper => "ABC",
-                    Layer::Symbols => "1/2",
-                    Layer::MoreSymbols => "2/2",
-                };
-                buttons.push(Button::new(Rect { x: 0, y, width: left.max(KEY_WIDTH), height: KEY_HEIGHT }, label, Press::Shift));
-                left = left.max(KEY_WIDTH);
-            }
-            for (index, key) in keys.chars().enumerate() {
-                let area = Rect { x: left + index as u32 * KEY_WIDTH, y, width: KEY_WIDTH, height: KEY_HEIGHT };
-                buttons.push(Button::new(area, &key.to_string(), Press::Key(key)));
-            }
-            if row == 2 {
-                let x = left + count * KEY_WIDTH;
-                buttons.push(Button::new(Rect { x, y, width: WIDTH - x, height: KEY_HEIGHT }, "DEL", Press::Delete));
-            }
-        }
-        let row = Rect { x: 0, y: KEY_TOP + 3 * KEY_HEIGHT, width: WIDTH, height: KEY_HEIGHT };
-        let symbols = if matches!(self.layer, Layer::Lower | Layer::Upper) { "123" } else { "abc" };
+        let mut buttons = self.key_rows(KEY_TOP, KEY_HEIGHT);
+        let row = Rect { x: 0, y: KEY_TOP + 4 * KEY_HEIGHT, width: WIDTH, height: KEY_HEIGHT };
+        let symbols = if self.layer == Layer::Symbols { "abc" } else { "123" };
         buttons.push(Button::new(split(row, 4, 0), symbols, Press::SwitchSymbols));
         buttons.push(Button::new(split(row, 4, 1), "SPACE", Press::Key(' ')));
         buttons.push(Button::new(split(row, 4, 2), if self.show_typed { "HIDE" } else { "SHOW" }, Press::ToggleShow));
         buttons.push(Button::new(split(row, 4, 3), "JOIN", Press::Join));
         buttons.push(Button::new(BOTTOM_ROW, "CANCEL", Press::CancelKeyboard));
+        buttons
+    }
+
+    /// The four rows of character keys from `top` down: digits, then three rows of
+    /// letters or symbols, the last between SHIFT and DEL. The symbol layer has no
+    /// SHIFT.
+    fn key_rows(&self, top: u32, height: u32) -> Vec<Button> {
+        let mut buttons = Vec::new();
+        for (row, keys) in self.layer.rows().iter().enumerate() {
+            let count = keys.chars().count() as u32;
+            let y = top + row as u32 * height;
+            let last = row == 3;
+            let left = if last {
+                KEY_SIDE + (WIDTH - 2 * KEY_SIDE - count * KEY_WIDTH) / 2
+            } else {
+                (WIDTH - count * KEY_WIDTH) / 2
+            };
+            if last && self.layer != Layer::Symbols {
+                let area = Rect { x: 0, y, width: KEY_SIDE, height };
+                let mut shift = Button { scale: TEXT_SMALL, ..Button::new(area, "SHIFT", Press::Shift) };
+                if self.layer == Layer::Upper {
+                    shift.color = PRESSED;
+                }
+                buttons.push(shift);
+            }
+            for (index, key) in keys.chars().enumerate() {
+                let area = Rect { x: left + index as u32 * KEY_WIDTH, y, width: KEY_WIDTH, height };
+                buttons.push(Button::new(area, &key.to_string(), Press::Key(key)));
+            }
+            if last {
+                buttons.push(Button::new(Rect { x: WIDTH - KEY_SIDE, y, width: KEY_SIDE, height }, "DEL", Press::Delete));
+            }
+        }
         buttons
     }
 
@@ -550,6 +760,7 @@ impl Ui {
             Page::Keyboard => self.render_keyboard_top(canvas),
             Page::Bluetooth => render_bluetooth(canvas, status),
             Page::Camera => self.render_camera(canvas),
+            Page::Console => self.render_console(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -585,6 +796,39 @@ impl Ui {
                 canvas.draw_text(MARGIN, 366, TEXT_SMALL, "image is cleared when the", MUTED);
                 canvas.draw_text(MARGIN, 392, TEXT_SMALL, "screen turns off.", MUTED);
             }
+        }
+    }
+
+    fn render_console(&self, canvas: &mut Canvas) {
+        title(canvas, "CONSOLE");
+        let rows = self.console_rows();
+        let lines = wrap(&self.console, CONSOLE_COLUMNS);
+        let end = lines.len().saturating_sub(self.console_scroll);
+        let start = end.saturating_sub(rows);
+        let height = rows as u32 * CONSOLE_LINE + 8;
+        canvas.fill(Rect { x: 0, y: CONSOLE_TOP - 4, width: WIDTH, height }, PANEL);
+        if lines.is_empty() {
+            canvas.draw_text(MARGIN, CONSOLE_TOP, TEXT_SMALL, "Type a command and RUN.", MUTED);
+            canvas.draw_text(MARGIN, CONSOLE_TOP + CONSOLE_LINE, TEXT_SMALL, "help lists them.", MUTED);
+        }
+        for (index, line) in lines[start..end].iter().enumerate() {
+            let color = if line.starts_with(CONSOLE_PROMPT) { ACCENT } else { FOREGROUND };
+            canvas.draw_text(MARGIN, CONSOLE_TOP + index as u32 * CONSOLE_LINE, TEXT_SMALL, line, color);
+        }
+        if self.console_scroll > 0 {
+            // At the right of the message line; a message is short while output waits.
+            let text = format!("{} lines up", self.console_scroll);
+            let x = WIDTH - MARGIN - text.len() as u32 * CHAR_WIDTH * TEXT_SMALL;
+            canvas.draw_text(x, MESSAGE_Y, TEXT_SMALL, &text, MUTED);
+        }
+        if self.console_keys {
+            // The end of the line being typed, then a cursor.
+            let shown = CONSOLE_COLUMNS.saturating_sub(3);
+            let characters: Vec<char> = self.command.chars().collect();
+            let tail: String = characters[characters.len().saturating_sub(shown)..].iter().collect();
+            canvas.fill(CONSOLE_INPUT.inset(2), BUTTON);
+            let y = CONSOLE_INPUT.y + (CONSOLE_INPUT.height - CHAR_HEIGHT * TEXT_SMALL) / 2;
+            canvas.draw_text(MARGIN, y, TEXT_SMALL, &format!("> {tail}_"), FOREGROUND);
         }
     }
 
@@ -663,16 +907,13 @@ mod tests {
 
     fn type_text(ui: &mut Ui, text: &str) {
         for character in text.chars() {
-            let target = [Layer::Lower, Layer::Upper, Layer::Symbols, Layer::MoreSymbols]
+            let has = |layer: Layer| character == ' ' || layer.rows().concat().contains(character);
+            let target = [ui.layer, Layer::Lower, Layer::Upper, Layer::Symbols]
                 .into_iter()
-                .find(|layer| character == ' ' || layer.rows().concat().contains(character))
+                .find(|&layer| has(layer))
                 .unwrap_or_else(|| panic!("no layer has {character:?}"));
             while ui.layer != target {
-                let same_group = matches!(
-                    (ui.layer, target),
-                    (Layer::Lower | Layer::Upper, Layer::Lower | Layer::Upper)
-                        | (Layer::Symbols | Layer::MoreSymbols, Layer::Symbols | Layer::MoreSymbols)
-                );
+                let same_group = matches!((ui.layer, target), (Layer::Lower | Layer::Upper, Layer::Lower | Layer::Upper));
                 tap_button(ui, if same_group { Press::Shift } else { Press::SwitchSymbols });
             }
             tap_button(ui, Press::Key(character));
@@ -798,8 +1039,8 @@ mod tests {
         assert_eq!(ui.press_at((4, (NETWORK_ROW_TOP + 5) as i32)), None);
 
         let ui = Ui::default();
-        for index in 0..3 {
-            let left = split(BOTTOM_ROW, 4, index);
+        for index in 0..4 {
+            let left = split(BOTTOM_ROW, 5, index);
             let gap = left.x + left.width + BUTTON_GAP / 2;
             assert_eq!(ui.press_at((gap as i32, (BOTTOM_ROW.y + 5) as i32)), None);
         }
@@ -891,7 +1132,9 @@ mod tests {
             (Page::Bluetooth, Layer::Lower),
             (Page::Camera, Layer::Lower),
         ];
-        pages.extend([Layer::Lower, Layer::Upper, Layer::Symbols, Layer::MoreSymbols].map(|layer| (Page::Keyboard, layer)));
+        let keyboards = [Layer::Lower, Layer::Upper, Layer::Symbols];
+        pages.extend(keyboards.map(|layer| (Page::Keyboard, layer)));
+        pages.extend(keyboards.map(|layer| (Page::Console, layer)));
         for (page, layer) in pages {
             ui.page = page;
             ui.layer = layer;
@@ -924,6 +1167,7 @@ mod tests {
             Page::Keyboard,
             Page::Bluetooth,
             Page::Camera,
+            Page::Console,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -946,11 +1190,14 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console] {
             ui.page = page;
-            for button in ui.buttons() {
-                let width = button.label.chars().count() as u32 * CHAR_WIDTH * button.scale;
-                assert!(width <= button.area.width, "{page:?}: {:?}", button.label);
+            for console_keys in [true, false] {
+                ui.console_keys = console_keys;
+                for button in ui.buttons() {
+                    let width = button.label.chars().count() as u32 * CHAR_WIDTH * button.scale;
+                    assert!(width <= button.area.width, "{page:?}: {:?}", button.label);
+                }
             }
         }
     }
@@ -1034,5 +1281,128 @@ mod tests {
         assert_eq!(ui.page, Page::Bluetooth);
         assert!(tap_button(&mut ui, Press::Home).is_none());
         assert_eq!(ui.page, Page::Home);
+    }
+
+    #[test]
+    fn console_runs_typed_commands_and_shows_output() {
+        let mut ui = Ui::default();
+        assert!(tap_button(&mut ui, Press::OpenConsole).is_none());
+        assert_eq!(ui.page, Page::Console);
+        // An empty line runs nothing.
+        assert!(tap_button(&mut ui, Press::Run).is_none());
+        type_text(&mut ui, "ls /data");
+        assert_eq!(ui.command, "ls /data");
+        assert!(ui.typed.is_empty(), "the passphrase is separate");
+        match tap_button(&mut ui, Press::Run) {
+            Some(Request::Console(line)) => assert_eq!(line, "ls /data"),
+            _ => panic!("expected a console request"),
+        }
+        assert!(ui.command.is_empty());
+        assert_eq!(ui.message, "Running...");
+        ui.add_console_output("j2\nlog\tdir\n\u{1b}[0m");
+        assert!(ui.message.is_empty());
+        assert_eq!(ui.console, ["j2> ls /data", "j2", "log    dir", "?[0m"]);
+
+        // LAST goes back through earlier commands, then starts again.
+        type_text(&mut ui, "wifi");
+        tap_button(&mut ui, Press::Run);
+        tap_button(&mut ui, Press::Delete);
+        tap_button(&mut ui, Press::LastCommand);
+        assert_eq!(ui.command, "wifi");
+        tap_button(&mut ui, Press::LastCommand);
+        assert_eq!(ui.command, "ls /data");
+        tap_button(&mut ui, Press::LastCommand);
+        assert_eq!(ui.command, "wifi");
+        tap_button(&mut ui, Press::Delete);
+        assert_eq!(ui.command, "wif");
+
+        // The screen turning off forgets it all, since output can hold a password.
+        ui.reset();
+        assert!(ui.console.is_empty() && ui.history.is_empty() && ui.command.is_empty());
+    }
+
+    #[test]
+    fn console_output_scrolls_and_is_limited() {
+        let mut ui = Ui { page: Page::Console, ..Ui::default() };
+        let text: String = (0..100).map(|index| format!("line {index}\n")).collect();
+        ui.add_console_output(&text);
+        tap_button(&mut ui, Press::ToggleConsoleKeys);
+        assert!(!ui.console_keys);
+        let rows = ui.console_rows();
+        tap_button(&mut ui, Press::ScrollDown);
+        assert_eq!(ui.message, "At the newest line");
+        tap_button(&mut ui, Press::ScrollUp);
+        assert_eq!(ui.console_scroll, rows - 1);
+        assert!(ui.message.is_empty());
+        for _ in 0..20 {
+            tap_button(&mut ui, Press::ScrollUp);
+        }
+        assert_eq!(ui.console_scroll, 100 - rows, "stops at the first line");
+        assert_eq!(ui.message, "At the first line");
+        tap_button(&mut ui, Press::ScrollDown);
+        assert_eq!(ui.console_scroll, 100 - rows - (rows - 1));
+        // New output shows the end again.
+        ui.add_console_output("more");
+        assert_eq!(ui.console_scroll, 0);
+        // Long lines wrap; old lines are dropped past the limit.
+        let long = "x".repeat(CONSOLE_COLUMNS * 2 + 1);
+        assert_eq!(wrap(&[long, String::new()], CONSOLE_COLUMNS).len(), 4);
+        let text = ["  info                  device report".to_string()];
+        assert_eq!(wrap(&text, 20), ["  info", "device report"]);
+        let text = ["  info      show kernel, SoC and memory".to_string()];
+        assert_eq!(wrap(&text, 20), ["  info      show", "kernel, SoC and", "memory"]);
+        assert_eq!(wrap(&["  abcdefghij".to_string()], 6), ["  abcd", "efghij"]);
+        ui.add_console_output(&"y\n".repeat(CONSOLE_KEEP + 5));
+        assert_eq!(ui.console.len(), CONSOLE_KEEP);
+        // Both layouts render, with the output scrolled and not.
+        use crate::display::tests::j2_format;
+        let mut canvas = Canvas::new(j2_format());
+        ui.console_scroll = 3;
+        ui.render(&mut canvas, &Status::default());
+        tap_button(&mut ui, Press::ToggleConsoleKeys);
+        ui.command = "z".repeat(COMMAND_LIMIT);
+        ui.render(&mut canvas, &Status::default());
+    }
+
+    #[test]
+    fn console_layout_fits_between_message_and_keyboard() {
+        assert!(CONSOLE_TOP - 4 > MESSAGE_Y + CHAR_HEIGHT * TEXT_SMALL);
+        let ui = Ui { page: Page::Console, ..Ui::default() };
+        assert!(CONSOLE_TOP + ui.console_rows() as u32 * CONSOLE_LINE + 4 <= CONSOLE_INPUT.y);
+        assert!(CONSOLE_INPUT.y + CONSOLE_INPUT.height <= CONSOLE_KEY_TOP);
+        assert_eq!((ui.console_rows(), CONSOLE_COLUMNS), (27, 42));
+        // The buttons beside the title leave it alone and end above the message.
+        assert!(CONSOLE_BAR.x > MARGIN + "CONSOLE".len() as u32 * CHAR_WIDTH * TEXT_LARGE);
+        assert!(CONSOLE_BAR.y + CONSOLE_BAR.height < MESSAGE_Y);
+        let ui = Ui { page: Page::Console, console_keys: false, ..Ui::default() };
+        assert!(CONSOLE_TOP + ui.console_rows() as u32 * CONSOLE_LINE + 4 <= BOTTOM_ROW.y);
+        assert_eq!(ui.console_rows(), 40);
+    }
+
+    #[test]
+    fn keyboards_have_digits_and_a_one_key_shift() {
+        for page in [Page::Keyboard, Page::Console] {
+            let mut ui = Ui { page, ..Ui::default() };
+            assert!(ui.buttons().iter().any(|button| button.press == Press::Key('7')), "{page:?}");
+            tap_button(&mut ui, Press::Shift);
+            assert_eq!(ui.layer, Layer::Upper);
+            tap_button(&mut ui, Press::Key('A'));
+            tap_button(&mut ui, Press::Key('b'));
+            tap_button(&mut ui, Press::Key('1'));
+            let typed = if page == Page::Console { &ui.command } else { &ui.typed };
+            assert_eq!(typed, "Ab1", "{page:?}");
+            // One symbol layer, and SHIFT is not on it.
+            tap_button(&mut ui, Press::SwitchSymbols);
+            assert!(ui.buttons().iter().all(|button| button.press != Press::Shift));
+            tap_button(&mut ui, Press::SwitchSymbols);
+            assert_eq!(ui.layer, Layer::Lower);
+        }
+        // The console's bottom row types a path without leaving the letters.
+        let mut ui = Ui { page: Page::Console, ..Ui::default() };
+        for character in "ls /data/j2-x.log".chars() {
+            assert_eq!(ui.layer, Layer::Lower);
+            tap_button(&mut ui, Press::Key(character));
+        }
+        assert_eq!(ui.command, "ls /data/j2-x.log");
     }
 }

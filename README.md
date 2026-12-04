@@ -156,17 +156,19 @@ The screen is a touch panel drawn by the init, adapted from amazing-a32-os
 (`src/ui.rs`) and laid out for 540x960. The home page is the status page: uptime,
 battery, whether `/data` is mounted, the USB state, the address, the saved network's
 name, SSH, and the newest lines of the init's log, read every 2 seconds. Below them,
-WI-FI, BLUETOOTH and POWER open the other pages:
+WI-FI, BLE, CAMERA, CONSOLE and POWER open the other pages, in small letters so that
+five fit:
 
 - WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
   Choosing one opens a keyboard for its passphrase, which shows only its last
   character unless SHOW is pressed. JOIN joins and saves the network, as
   `wifi join` does. FORGET does what `wifi forget` does.
-- BLUETOOTH, in smaller letters because the word is too wide for a third of the row
-  at the normal size, shows the BLE scan's state, up to 4 sensors with their name,
+- BLE shows the BLE scan's state, up to 4 sensors with their name,
   values, battery and age, and the 6 strongest devices by name or kind. ON and OFF
   do what `bluetooth on` and `bluetooth off` do, keeping the choice. From
   amazing-a32-os at d617ab7.
+- CAMERA takes photos and shows live video; see "Camera page on the panel".
+- CONSOLE runs the serial console's commands; see "Console page" below.
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
 
 Restarting, powering off and forgetting each ask first, with the confirming button
@@ -207,6 +209,30 @@ opened it showing `off` and `None heard.`; ON logged `bluetooth: turned on` and
 (30b6677), the page showed the sensor as `MJ_HT_V1 36:74:93  BAT 53%`, the end of the
 address kept because two sensors of one model share a name, and the strongest list as
 the signal and a name or kind, such as `-67  LYWSD03MMC` and `-78  Apple Find My`.
+
+### Console page
+
+Ported from amazing-a32-os d7253a7. The CONSOLE page runs the serial console's
+commands (`help` lists them), typed with an on-screen keyboard shorter than the
+passphrase one (54 px keys instead of 76): RUN runs the line and LAST brings back
+earlier ones (up to 20). HIDE and BACK sit beside the title; HIDE hides the keyboard
+to show 40 lines of 42 characters instead of 27, with UP and DOWN to scroll (they say
+so when there is nothing further), and KEYS brings it back. Long lines wrap at spaces.
+
+Both keyboards are laid out like a phone keyboard (amazing-a32-os 08defcb): a row of
+digits, three rows of letters with SHIFT and DEL beside the last, and 123 for one
+layer holding every other printable character. SHIFT applies to the next key only.
+The console's bottom row is 123, LAST, `/`, `-`, SPACE, `.` and RUN, so most
+commands and paths need no layer switch. This came from the user testing the first
+console keyboard, which needed a switch for every digit, `/` or `-`.
+
+Tested from flash on 2026-12-05 by the user, by hand: commands with their output, the
+smaller keyboard, HIDE with UP and DOWN, and then the phone-style keyboard, all OK. A command runs on the panel's worker thread, so the screen keeps answering,
+but the next request (a scan, a photo) waits for it; `sh` and `alpine` lines that
+do not end hold it up the same way. Only the command's name is logged, since the rest
+can be a password. Turning the screen off clears the commands and output, and output
+that arrives while it is off is dropped. Anyone holding the phone can therefore run
+commands as root, as the USB serial console already allows.
 
 The framebuffer is `mtkfb`, 540x960 at 32 bits with red first in memory, three pages
 in rows of 544 pixels (stride 2176). The backlight is 0 under this init, so the init
