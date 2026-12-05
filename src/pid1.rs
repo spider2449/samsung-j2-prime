@@ -2118,12 +2118,18 @@ fn read_status() -> Status {
     let mounted = read("/proc/mounts").is_ok_and(|mounts| mounts.lines().any(|line| line.split(' ').nth(1) == Some(DATA_DIR)));
     let log_text = fs::read_to_string(INIT_LOG).unwrap_or_default();
     let lines: Vec<&str> = log_text.lines().collect();
+    let capacity = read(BATTERY_CAPACITY).ok().and_then(|text| text.parse().ok());
+    let address = crate::network::address();
     Status {
         uptime_seconds,
+        time: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_secs()),
+        battery_percent: capacity,
+        charging: read(BATTERY_STATUS).is_ok_and(|state| state.eq_ignore_ascii_case("charging")),
+        wifi_up: address.is_some(),
         battery,
         data: if mounted { "mounted" } else { "not mounted" }.into(),
         usb: read(usb::STATE).unwrap_or_else(|err| err.to_string()),
-        wifi: read(crate::network::STATE_FILE).map_or_else(|_| "not started".to_string(), |state| match crate::network::address() {
+        wifi: read(crate::network::STATE_FILE).map_or_else(|_| "not started".to_string(), |state| match address {
             Some(address) => address,
             None => state,
         }),

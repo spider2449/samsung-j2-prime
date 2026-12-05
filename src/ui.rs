@@ -5,6 +5,7 @@
 use crate::audio::{Output, VOLUME_STEPS};
 use crate::devices::{self, KeyAction, Snapshot};
 use crate::display::{Canvas, Rect, Rgb, ACCENT, BACKGROUND, FOREGROUND};
+use crate::home::{self, App};
 use crate::level::{self, Level, Reading};
 use crate::photo;
 use crate::screen::{self, Status};
@@ -31,10 +32,8 @@ pub const HEIGHT: u32 = 960;
 // Buttons leave space around them, so that a finger on the space presses nothing.
 const BUTTON_GAP: u32 = 8;
 const BOTTOM_ROW: Rect = Rect { x: MARGIN, y: HEIGHT - MARGIN - 74, width: WIDTH - MARGIN * 2, height: 74 };
-/// The home page has four rows of three buttons: more to a row do not fit CONSOLE.
-const HOME_UPPER_ROW: Rect = Rect { y: BOTTOM_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
-const HOME_TOP_ROW: Rect = Rect { y: HOME_UPPER_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
-const HOME_FIRST_ROW: Rect = Rect { y: HOME_TOP_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
+/// A row of buttons over the bottom one, as on the radio and devices pages.
+const UPPER_ROW: Rect = Rect { y: BOTTOM_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
 /// The devices page: a value per line, from this height down.
 const DEVICES_TOP: u32 = 130;
 const DEVICES_LINE: u32 = 92;
@@ -74,6 +73,72 @@ const LEVEL_CLOSE: f32 = 0.5;
 const TUBE_WIDTH: u32 = 84;
 const TUBE_LENGTH: u32 = 480;
 const LEVEL_TEXT_Y: u32 = 660;
+
+/// The home screen, after the iPhone's: a clock widget under the status bar, icons
+/// with their names in four columns, and a dock of four icons at the bottom.
+const ICON: u32 = 104;
+const COLUMN: u32 = WIDTH / 4;
+const WIDGET: Rect = Rect { x: 24, y: home::STATUS_BAR + 14, width: WIDTH - 48, height: 260 };
+const GRID_TOP: u32 = WIDGET.y + WIDGET.height + 36;
+const GRID_ROW: u32 = 168;
+const DOCK: Rect = Rect { x: 16, y: HEIGHT - 150, width: WIDTH - 32, height: 134 };
+const GRID_APPS: [(App, &str, Press); 5] = [
+    (App::Radio, "Radio", Press::OpenRadio),
+    (App::Gps, "GPS", Press::OpenGps),
+    (App::Level, "Level", Press::OpenLevel),
+    (App::Devices, "Devices", Press::OpenDevices),
+    (App::Gpu, "GPU", Press::OpenGpu),
+];
+const DOCK_APPS: [(App, Press); 4] = [
+    (App::Camera, Press::OpenCamera),
+    (App::Console, Press::OpenConsole),
+    (App::Status, Press::OpenStatus),
+    (App::Settings, Press::OpenSettings),
+];
+/// The settings page: one group of rows, each opening a page.
+const SETTINGS_ROWS: [(App, &str, Press); 4] = [
+    (App::Wifi, "Wi-Fi", Press::OpenNetworks),
+    (App::Bluetooth, "Bluetooth", Press::OpenBluetooth),
+    (App::Touch, "Touch", Press::OpenTouch),
+    (App::Power, "Power", Press::OpenPower),
+];
+const SETTINGS_TOP: u32 = 150;
+const SETTINGS_ROW: u32 = 96;
+const SETTINGS_ICON: u32 = 60;
+
+/// An icon on the home screen: what it opens, its name if shown, where a finger
+/// presses it, and where it is drawn.
+struct Slot {
+    app: App,
+    name: Option<&'static str>,
+    press: Press,
+    area: Rect,
+    icon: (u32, u32),
+}
+
+fn home_slots() -> Vec<Slot> {
+    let at = |index: u32, top: u32| (index * COLUMN + (COLUMN - ICON) / 2, top);
+    let mut slots: Vec<Slot> = GRID_APPS
+        .iter()
+        .enumerate()
+        .map(|(index, &(app, name, press))| {
+            let (column, row) = (index as u32 % 4, index as u32 / 4);
+            let top = GRID_TOP + row * GRID_ROW;
+            let area = Rect { x: column * COLUMN + 8, y: top, width: COLUMN - 16, height: ICON + 36 };
+            Slot { app, name: Some(name), press, area, icon: at(column, top) }
+        })
+        .collect();
+    for (index, &(app, press)) in DOCK_APPS.iter().enumerate() {
+        let top = DOCK.y + (DOCK.height - ICON) / 2;
+        let area = Rect { x: index as u32 * COLUMN + 8, y: DOCK.y + 8, width: COLUMN - 16, height: DOCK.height - 16 };
+        slots.push(Slot { app, name: None, press, area, icon: at(index as u32, top) });
+    }
+    slots
+}
+
+fn settings_row(index: usize) -> Rect {
+    Rect { x: 16, y: SETTINGS_TOP + index as u32 * SETTINGS_ROW, width: WIDTH - 32, height: SETTINGS_ROW }
+}
 
 const PASSPHRASE_LIMIT: usize = 63;
 /// The console page: the title with two buttons beside it, the terminal, and a
@@ -171,6 +236,8 @@ enum Page {
     Gps,
     Gpu,
     Touch,
+    Settings,
+    Status,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -236,6 +303,8 @@ enum Press {
     NextSupply,
     OpenTouch,
     ToggleTouchWake,
+    OpenSettings,
+    OpenStatus,
 }
 
 struct Button {
@@ -277,6 +346,8 @@ fn opener(page: Page) -> Option<Press> {
         Page::Gpu => Press::OpenGpu,
         Page::Power => Press::OpenPower,
         Page::Touch => Press::OpenTouch,
+        Page::Settings => Press::OpenSettings,
+        Page::Status => Press::OpenStatus,
         Page::Home | Page::ConfirmRestart | Page::ConfirmPowerOff | Page::ConfirmForget | Page::Keyboard => return None,
     })
 }
@@ -680,6 +751,8 @@ impl Ui {
             Page::ConfirmRestart | Page::ConfirmPowerOff => Press::OpenPower,
             Page::ConfirmForget => Press::OpenNetworksList,
             Page::Keyboard => Press::CancelKeyboard,
+            // These open from the settings page.
+            Page::Networks | Page::Bluetooth | Page::Touch | Page::Power => Press::OpenSettings,
             _ => Press::Home,
         })
     }
@@ -815,6 +888,8 @@ impl Ui {
                 return Some(Request::Supply(next));
             }
             Press::OpenTouch => self.page = Page::Touch,
+            Press::OpenSettings => self.page = Page::Settings,
+            Press::OpenStatus => self.page = Page::Status,
             Press::ToggleTouchWake => return Some(Request::TouchWake(!self.touch_wake)),
             Press::AskRestart => self.page = Page::ConfirmRestart,
             Press::AskPowerOff => self.page = Page::ConfirmPowerOff,
@@ -915,27 +990,12 @@ impl Ui {
 
     fn buttons(&self) -> Vec<Button> {
         match self.page {
-            // Five to a row only fit at the small size, and BLUETOOTH not even then.
-            Page::Home => [
-                ("WI-FI", Press::OpenNetworks),
-                ("BLE", Press::OpenBluetooth),
-                ("CAMERA", Press::OpenCamera),
-                ("CONSOLE", Press::OpenConsole),
-                ("LEVEL", Press::OpenLevel),
-                ("DEVICES", Press::OpenDevices),
-                ("RADIO", Press::OpenRadio),
-                ("GPS", Press::OpenGps),
-                ("GPU", Press::OpenGpu),
-                ("POWER", Press::OpenPower),
-                ("TOUCH", Press::OpenTouch),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (label, press))| {
-                let row = [HOME_FIRST_ROW, HOME_TOP_ROW, HOME_UPPER_ROW, BOTTOM_ROW][index / 3];
-                Button::new(split(row, 3, index as u32 % 3), label, press)
-            })
-            .collect(),
+            // Drawn as icons and rows, not as buttons.
+            Page::Home => home_slots().into_iter().map(|slot| Button::new(slot.area, "", slot.press)).collect(),
+            Page::Settings => {
+                SETTINGS_ROWS.iter().enumerate().map(|(index, &(_, _, press))| Button::new(settings_row(index), "", press)).collect()
+            }
+            Page::Status => Vec::new(),
             Page::Gpu => {
                 let deeper = if self.gpu_view + 1 == crate::gpu::VIEWS.len() { "START" } else { "DEEPER" };
                 vec![Button::new(BOTTOM_ROW, deeper, Press::GpuNext)]
@@ -960,10 +1020,10 @@ impl Ui {
                 let mut buttons = vec![power];
                 if on {
                     buttons.extend([
-                        Button::new(split(HOME_UPPER_ROW, 4, 0), "<<", Press::RadioSeek(false)),
-                        Button::new(split(HOME_UPPER_ROW, 4, 1), "<", Press::RadioStep(false)),
-                        Button::new(split(HOME_UPPER_ROW, 4, 2), ">", Press::RadioStep(true)),
-                        Button::new(split(HOME_UPPER_ROW, 4, 3), ">>", Press::RadioSeek(true)),
+                        Button::new(split(UPPER_ROW, 4, 0), "<<", Press::RadioSeek(false)),
+                        Button::new(split(UPPER_ROW, 4, 1), "<", Press::RadioStep(false)),
+                        Button::new(split(UPPER_ROW, 4, 2), ">", Press::RadioStep(true)),
+                        Button::new(split(UPPER_ROW, 4, 3), ">>", Press::RadioSeek(true)),
                         Button::new(split(BOTTOM_ROW, 2, 1), output, Press::RadioOutput),
                     ]);
                 }
@@ -975,14 +1035,14 @@ impl Ui {
                     Torch::Rear => "REAR ON",
                     Torch::Front => "FRONT ON",
                 };
-                let mut torch = Button::new(split(HOME_UPPER_ROW, 3, 1), label, Press::ToggleTorch);
+                let mut torch = Button::new(split(UPPER_ROW, 3, 1), label, Press::ToggleTorch);
                 if self.torch != Torch::Off {
                     torch.color = PRESSED;
                 }
                 vec![
-                    Button::new(split(HOME_UPPER_ROW, 3, 0), "VIBRATE", Press::Vibrate),
+                    Button::new(split(UPPER_ROW, 3, 0), "VIBRATE", Press::Vibrate),
                     torch,
-                    Button::new(split(HOME_UPPER_ROW, 3, 2), "CHIME", Press::Chime),
+                    Button::new(split(UPPER_ROW, 3, 2), "CHIME", Press::Chime),
                     Button::new(split(BOTTOM_ROW, 2, 0), "EARPIECE", Press::Earpiece),
                     Button::new(split(BOTTOM_ROW, 2, 1), "RECORD", Press::Echo),
                 ]
@@ -1167,8 +1227,9 @@ impl Ui {
             }
         };
         match self.page {
-            // The status page, above the buttons.
-            Page::Home => screen::draw(canvas, WIDTH, HOME_FIRST_ROW.y - MARGIN, status),
+            Page::Home => self.render_home(canvas, status),
+            Page::Settings => self.render_settings(canvas, status),
+            Page::Status => screen::draw(canvas, WIDTH, HEIGHT - MARGIN, status),
             Page::Power => {
                 title(canvas, "POWER");
                 let note: &[&str] = match self.supply {
@@ -1223,14 +1284,82 @@ impl Ui {
             Page::Gpu => self.render_gpu(canvas),
         }
         for button in self.buttons() {
+            if matches!(self.page, Page::Home | Page::Settings) {
+                break;
+            }
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
             canvas.fill(button.area.inset(2), color);
             canvas.draw_text_centered(button.area, button.scale, &button.label, FOREGROUND);
         }
         // The console has no message line: its text starts under the title.
-        if !self.message.is_empty() && !matches!(self.page, Page::Home | Page::Console) {
+        if !self.message.is_empty() && !matches!(self.page, Page::Home | Page::Console | Page::Settings | Page::Status) {
             let y = if self.page == Page::Keyboard { KEYBOARD_MESSAGE_Y } else { MESSAGE_Y };
             canvas.draw_text(MARGIN, y, TEXT_SMALL, &fit(&self.message, WIDTH - 2 * MARGIN, TEXT_SMALL), ACCENT);
+        }
+    }
+
+    fn render_home(&self, canvas: &mut Canvas, status: &Status) {
+        home::draw_wallpaper(canvas, WIDTH, HEIGHT);
+        home::status_bar(canvas, WIDTH, status);
+        home::clock_widget(canvas, WIDGET, HEIGHT, status);
+        home::glass(canvas, DOCK, 40, HEIGHT, home::WHITE, 0.2);
+        for slot in home_slots() {
+            let (x, y) = slot.icon;
+            home::icon(canvas, slot.app, x, y, ICON, self.pressed == Some(slot.press));
+            if let Some(name) = slot.name {
+                let column = Rect { x: x - (COLUMN - ICON) / 2, y: y + ICON + 12, width: COLUMN, height: 14 };
+                home::label(canvas, column, name);
+            }
+        }
+    }
+
+    /// A list as on the iPhone's settings: an icon, a name, the current value and an
+    /// arrow on each row.
+    fn render_settings(&self, canvas: &mut Canvas, status: &Status) {
+        canvas.clear(Rgb(0, 0, 0));
+        home::status_bar(canvas, WIDTH, status);
+        canvas.draw_text(24, 74, TEXT_LARGE, "Settings", home::WHITE);
+        let group = Rect { height: SETTINGS_ROWS.len() as u32 * SETTINGS_ROW, ..settings_row(0) };
+        home::rounded_box(canvas, group, 20, |_| home::GROUP);
+        let last = SETTINGS_ROWS.len() - 1;
+        for (index, &(app, name, press)) in SETTINGS_ROWS.iter().enumerate() {
+            let row = settings_row(index);
+            if self.pressed == Some(press) {
+                if index == 0 || index == last {
+                    home::rounded_box(canvas, row, 20, |_| home::GROUP_PRESSED);
+                } else {
+                    canvas.fill(row, home::GROUP_PRESSED);
+                }
+            }
+            home::icon(canvas, app, row.x + 18, row.y + (SETTINGS_ROW - SETTINGS_ICON) / 2, SETTINGS_ICON, false);
+            let text_x = row.x + 18 + SETTINGS_ICON + 22;
+            canvas.draw_text(text_x, row.y + 38, TEXT_MEDIUM, name, home::WHITE);
+            let value = match press {
+                Press::OpenNetworks if status.wifi_up => status.network.clone(),
+                Press::OpenNetworks => "Off".to_string(),
+                Press::OpenBluetooth if status.bluetooth.starts_with("scanning") => "On".to_string(),
+                Press::OpenBluetooth => "Off".to_string(),
+                Press::OpenTouch if self.touch_wake => "Tap to wake".to_string(),
+                Press::OpenTouch => "No tap wake".to_string(),
+                _ => self.supply.label(),
+            };
+            let chevron_x = row.x + row.width - 34;
+            let name_end = text_x + name.len() as u32 * CHAR_WIDTH * TEXT_MEDIUM;
+            let value = fit(&value, chevron_x - 16 - name_end - 16, TEXT_SMALL);
+            let value_width = (value.chars().count() as u32 * CHAR_WIDTH).saturating_sub(1) * TEXT_SMALL;
+            canvas.draw_text(chevron_x - 16 - value_width, row.y + 41, TEXT_SMALL, &value, home::GREY);
+            canvas.draw_text(chevron_x, row.y + 38, TEXT_MEDIUM, ">", home::GREY);
+            if index != last {
+                canvas.fill(Rect { x: text_x, y: row.y + row.height - 1, width: row.x + row.width - text_x, height: 1 }, home::SEPARATOR);
+            }
+        }
+        let footer = group.y + group.height + 28;
+        let lines = [
+            format!("J2 Prime, up {}", screen::uptime_text(status.uptime_seconds)),
+            format!("Wi-Fi {}", if status.wifi_up { status.wifi.as_str() } else { "not connected" }),
+        ];
+        for (index, line) in lines.iter().enumerate() {
+            canvas.draw_text(36, footer + index as u32 * 28, TEXT_SMALL, &fit(line, WIDTH - 72, TEXT_SMALL), home::GREY);
         }
     }
 
@@ -1551,7 +1680,12 @@ mod tests {
         ui.touch(None)
     }
 
+    /// Taps a button on the page shown. From the home page, a page that opens from
+    /// settings is reached through settings, as by hand.
     fn tap_button(ui: &mut Ui, press: Press) -> Option<Request> {
+        if ui.page == Page::Home && SETTINGS_ROWS.iter().any(|&(_, _, row)| row == press) {
+            tap_button(ui, Press::OpenSettings);
+        }
         let button = ui
             .buttons()
             .into_iter()
@@ -1589,9 +1723,12 @@ mod tests {
     #[test]
     fn a_button_acts_on_release_over_it() {
         let mut ui = Ui::default();
-        // WI-FI, the first button of the top row.
-        ui.touch(Some((100, (HOME_FIRST_ROW.y + 30) as i32)));
+        // Settings, the last icon in the dock, then Wi-Fi, its first row.
+        ui.touch(Some((WIDTH as i32 - 60, (DOCK.y + 60) as i32)));
         assert_eq!(ui.page, Page::Home);
+        assert!(ui.touch(None).is_none());
+        assert_eq!(ui.page, Page::Settings);
+        ui.touch(Some((100, (SETTINGS_TOP + 40) as i32)));
         assert!(matches!(ui.touch(None), Some(Request::Scan)));
         assert_eq!(ui.page, Page::Networks);
     }
@@ -1618,6 +1755,9 @@ mod tests {
         tap_button(&mut ui, Press::AskPowerOff);
         ui.key(158);
         assert_eq!(ui.page, Page::Power);
+        // Back to settings, where power opened from, then home.
+        ui.key(158);
+        assert_eq!(ui.page, Page::Settings);
         ui.key(158);
         assert_eq!(ui.page, Page::Home);
         ui.page = Page::Keyboard;
@@ -1651,8 +1791,11 @@ mod tests {
         tap_button(&mut ui, Press::OpenPower);
         tap_button(&mut ui, Press::AskRestart);
         ui.key(158);
+        // Power opened from settings, the page used before it.
         ui.key(254);
-        assert_eq!(ui.page, Page::Camera);
+        assert_eq!(ui.page, Page::Settings);
+        ui.key(254);
+        assert_eq!(ui.page, Page::Power);
         assert_eq!(ui.last_key, Some("RECENT"));
     }
 
@@ -1765,7 +1908,20 @@ mod tests {
             card: devices::Card::Mounted { fs: "vfat", size: 31_914_983_424, free: 30_100_000_000 },
         });
         ui.last_key = Some("VOLUME UP");
-        let status = Status { log: (0..100).map(|n| format!("line {n}")).collect(), ..Status::default() };
+        let status = Status {
+            log: (0..100).map(|n| format!("line {n}")).collect(),
+            // 2026-12-05 21:07 in Taiwan.
+            time: Some(1_796_428_800 + 13 * 3600 + 7 * 60),
+            battery: "87% charging".to_string(),
+            battery_percent: Some(87),
+            charging: true,
+            wifi: "192.168.1.104/24".to_string(),
+            wifi_up: true,
+            network: "home network".to_string(),
+            bluetooth: "off".to_string(),
+            uptime_seconds: 3725,
+            ..Status::default()
+        };
         ui.radio = crate::fm::Status { frequency: Some(10170), rssi: Some(-71), output: Some(Output::Headset) };
         ui.gps = crate::gps::Status {
             on: true,
@@ -1776,7 +1932,7 @@ mod tests {
             accuracy: Some(8.0),
         };
         ui.gpu_image = Some(photo::Rgb { width: 512, height: 512, data: (0..512 * 512 * 3).map(|i| (i % 251) as u8).collect() });
-        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps"), (Page::Gpu, "gpu")] {
+        for (page, name) in [(Page::Home, "home"), (Page::Settings, "settings"), (Page::Status, "status"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps"), (Page::Gpu, "gpu")] {
             ui.page = page;
             ui.render(&mut canvas, &status);
             let bytes = (format.bits_per_pixel / 8) as usize;
@@ -1919,17 +2075,16 @@ mod tests {
         assert_eq!(ui.press_at((270, between as i32)), None);
         assert_eq!(ui.press_at((4, (NETWORK_ROW_TOP + 5) as i32)), None);
 
+        // Between icons, and between an icon's name and the next row.
         let ui = Ui::default();
-        for row in [HOME_TOP_ROW, HOME_UPPER_ROW, BOTTOM_ROW] {
-            for index in 0..2 {
-                let left = split(row, 3, index);
-                let gap = left.x + left.width + BUTTON_GAP / 2;
-                assert_eq!(ui.press_at((gap as i32, (row.y + 5) as i32)), None);
+        for index in 1..4 {
+            for y in [GRID_TOP + 20, DOCK.y + 60] {
+                assert_eq!(ui.press_at(((index * COLUMN) as i32, y as i32)), None);
             }
-            assert_eq!(ui.press_at((4, (row.y + 5) as i32)), None);
         }
-        // Between the two rows.
-        assert_eq!(ui.press_at((100, (BOTTOM_ROW.y - BUTTON_GAP / 2) as i32)), None);
+        assert_eq!(ui.press_at((70, (GRID_TOP + GRID_ROW - 2) as i32)), None);
+        // The widget opens nothing.
+        assert_eq!(ui.press_at((270, (WIDGET.y + 100) as i32)), None);
     }
 
     #[test]
@@ -2178,7 +2333,7 @@ mod tests {
         assert!(matches!(tap_button(&mut ui, Press::BluetoothOff), Some(Request::Bluetooth(false))));
         assert_eq!(ui.page, Page::Bluetooth);
         assert!(ui.key(158).is_none());
-        assert_eq!(ui.page, Page::Home);
+        assert_eq!(ui.page, Page::Settings);
     }
 
     /// The bytes of a request for the shell, or nothing.

@@ -153,11 +153,21 @@ Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log
 ## Touch panel
 
 The screen is a touch panel drawn by the init, adapted from amazing-a32-os
-(`src/ui.rs`) and laid out for 540x960. The home page is the status page: uptime,
-battery, whether `/data` is mounted, the USB state, the address, the saved network's
-name, SSH, and the newest lines of the init's log, read every 2 seconds. Below them,
-in two rows of three (six to a row do not fit CONSOLE), WI-FI, BLE, CAMERA,
-CONSOLE, LEVEL and POWER open the other pages:
+(`src/ui.rs`) and laid out for 540x960.
+
+Since 2026-12-05 the home page is laid out after the iPhone's (`src/home.rs`): a
+gradient wallpaper; a status bar with the time, Wi-Fi (dim without an address), the
+battery's level and a battery that is green while charging and red at 20% or less; a
+clock widget with the date, the time in large stroke-drawn digits, the battery and the
+address; app icons in four columns with their names (Radio, GPS, Level, Devices, GPU);
+and a translucent dock of Camera, Console, Status and Settings. Icons are drawn from
+circles, boxes, lines, arcs and triangles on a 64-unit grid, worked out once per size
+and kept as runs of pixels, and a pressed icon darkens. The time is UTC+8 (Taiwan,
+`home::UTC_OFFSET_SECONDS`) from SNTP, and `--:--` until the clock is set. Status is
+the former home page: uptime, battery, `/data`, USB, the address, the saved network,
+SSH, Bluetooth and the newest log lines, read every 2 seconds. Settings is a list, as
+on the iPhone, of Wi-Fi, Bluetooth, Touch and Power with their current values; BACK
+from those pages returns to Settings. The pages:
 
 - WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
   Choosing one opens a keyboard for its passphrase, which shows only its last

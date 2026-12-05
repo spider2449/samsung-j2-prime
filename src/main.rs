@@ -53,6 +53,8 @@ mod probe;
 #[cfg(any(target_os = "linux", test))]
 mod properties;
 #[cfg(any(target_os = "linux", test))]
+mod home;
+#[cfg(any(target_os = "linux", test))]
 mod screen;
 mod shell;
 #[cfg(any(target_os = "linux", test))]

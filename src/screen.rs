@@ -17,7 +17,14 @@ const LINE: u32 = 10;
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Status {
     pub uptime_seconds: u64,
+    /// The Unix time, for the clock.
+    pub time: Option<u64>,
     pub battery: String,
+    /// For the status bar: the level, whether it is charging, and whether Wi-Fi
+    /// has an address.
+    pub battery_percent: Option<u32>,
+    pub charging: bool,
+    pub wifi_up: bool,
     pub data: String,
     pub usb: String,
     pub wifi: String,
