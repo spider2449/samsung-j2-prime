@@ -41,6 +41,7 @@ extern "C" {
     ) -> c_int;
     fn setsockopt(socket: c_int, level: c_int, name: c_int, value: *const c_void, length: c_uint) -> c_int;
     fn syscall(number: c_long, ...) -> c_long;
+    fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
 }
 
 const MS_RDONLY: c_ulong = 1;
@@ -107,7 +108,9 @@ const TIME_SERVERS: &[&str] = &["time.google.com:123", "pool.ntp.org:123", "216.
 const TIME_REPLY_WAIT: Duration = Duration::from_secs(5);
 const TIME_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const TIME_SYNC_RETRY: Duration = Duration::from_secs(60);
-const STOCK_HWCLOCK: &str = "/system/bin/hwclock";
+/// RTC_SET_TIME, _IOW('p', 0x0a, struct rtc_time): nine ints. The stock toybox
+/// `hwclock` crashes, which left the RTC counting from 2019.
+const RTC_SET_TIME: c_int = 0x4024_700a;
 const SYS_RTC: &str = "/sys/class/rtc/rtc0/dev";
 const RTC_DEVICE: &str = "/dev/rtc0";
 
@@ -548,13 +551,23 @@ fn save_clock_to_rtc() -> io::Result<()> {
         let (major, minor) = usb::parse_dev(&dev).ok_or_else(|| io::Error::other(format!("bad device number: {dev}")))?;
         make_char_device(RTC_DEVICE, major, minor, 0o600)?;
     }
-    let status =
-        run_child(stock_command(STOCK_HWCLOCK).args(["-w", "-u"]).stdout(Stdio::null()).stderr(Stdio::null()))?;
-    if status.success() {
+    let unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(io::Error::other)?.as_secs();
+    let time = rtc_time(unix);
+    let rtc = fs::OpenOptions::new().read(true).write(true).open(RTC_DEVICE)?;
+    // SAFETY: `time` is a valid struct rtc_time for the call's duration.
+    if unsafe { ioctl(rtc.as_raw_fd(), RTC_SET_TIME, time.as_ptr()) } == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!("hwclock ended with {status}")))
+        Err(io::Error::last_os_error())
     }
+}
+
+/// A Unix time as the kernel's struct rtc_time, in UTC: seconds, minutes, hours,
+/// day of the month, month from 0, years since 1900, and three fields left 0.
+fn rtc_time(unix: u64) -> [c_int; 9] {
+    let (days, seconds) = ((unix / 86_400) as i64, (unix % 86_400) as c_int);
+    let (year, month, day) = crate::home::civil_date(days);
+    [seconds % 60, seconds / 60 % 60, seconds / 3600, day as c_int, month as c_int - 1, year as c_int - 1900, 0, 0, 0]
 }
 
 /// Whether a network is saved, so that it is expected to work.

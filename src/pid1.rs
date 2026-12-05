@@ -261,6 +261,8 @@ const BLUETOOTH_DEVICE: &str = "/dev/stpbt";
 const BLUETOOTH_SETTING: &str = "/data/j2/bluetooth";
 /// `off` when a touch must not wake the screen; anything else, or none, lets it.
 const TOUCH_WAKE_SETTING: &str = "/data/j2/touch-wake";
+/// The lock screen's passcode, readable by root only; none when it opens on a swipe.
+const PASSCODE_SETTING: &str = "/data/j2/passcode";
 const BLUETOOTH_REPLY_WAIT: Duration = Duration::from_secs(2);
 const BLUETOOTH_RETRY: Duration = Duration::from_secs(30);
 const BLUETOOTH_IDLE_CHECK: Duration = Duration::from_secs(2);
@@ -317,6 +319,49 @@ fn set_touch_wake(on: Option<bool>) -> io::Result<String> {
     send_to_panel(PanelInput::TouchWake(on));
     log(&describe(on));
     Ok(describe(on))
+}
+
+/// Reads the passcode, once /data is mounted. Until then the lock screen opens on a
+/// swipe; that is a few seconds after boot.
+fn load_passcode() {
+    let code = fs::read_to_string(PASSCODE_SETTING).ok().map(|text| text.trim().to_string());
+    let code = code.filter(|code| crate::ui::valid_passcode(code));
+    if code.is_some() {
+        log("passcode: on");
+    }
+    send_to_panel(PanelInput::Passcode(code));
+}
+
+/// Sets the passcode, removes it with `Some("off")`, or with `None` says whether one
+/// is set. Never shows or logs the passcode.
+fn set_passcode(code: Option<&str>) -> io::Result<String> {
+    let Some(code) = code else {
+        let on = fs::read_to_string(PASSCODE_SETTING).is_ok_and(|text| crate::ui::valid_passcode(text.trim()));
+        return Ok(format!("passcode: {}", if on { "on" } else { "off, a swipe opens the lock screen" }));
+    };
+    if !crate::network::DATA_READY.load(Ordering::Acquire) {
+        return Err(io::Error::other("/data is not mounted, so the passcode could not be kept"));
+    }
+    if code == "off" {
+        match fs::remove_file(PASSCODE_SETTING) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        send_to_panel(PanelInput::Passcode(None));
+        log("passcode: off");
+        return Ok("passcode: off".to_string());
+    }
+    if !crate::ui::valid_passcode(code) {
+        return Err(io::Error::other(format!("a passcode is {} digits", crate::ui::PASSCODE_LENGTH)));
+    }
+    fs::create_dir_all(SETTINGS_DIR)?;
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(PASSCODE_SETTING)?;
+    file.write_all(format!("{code}
+").as_bytes())?;
+    file.sync_all()?;
+    send_to_panel(PanelInput::Passcode(Some(code.to_string())));
+    log("passcode: on");
+    Ok("passcode: on".to_string())
 }
 
 /// How the phone takes its power. Battery until the setting is read from /data.
@@ -862,6 +907,8 @@ enum PanelInput {
     Supply(crate::supply::Mode),
     /// Whether a touch wakes the screen, once read or set.
     TouchWake(bool),
+    /// The lock screen's passcode, once read or set.
+    Passcode(Option<String>),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1465,6 +1512,8 @@ fn run_status_screen() -> io::Result<()> {
     }
     let mut frame = 0u32;
     let mut panel = Ui::default();
+    // The phone starts on the lock screen, as after the screen turns off.
+    panel.reset();
     let mut work = PanelWork::default();
     // Read every interval, not on each redraw for a touch, because it reads the log.
     let mut status: Option<(Instant, Status)> = None;
@@ -1516,9 +1565,11 @@ fn run_status_screen() -> io::Result<()> {
                         if SCREEN_ON.load(Ordering::Acquire) || home {
                             last_use = Instant::now();
                         }
+                        // HOME on the dark screen only wakes it, to the lock screen.
                         if home && !SCREEN_ON.load(Ordering::Acquire) {
                             set_screen(true);
                             was_on = true;
+                            continue;
                         }
                         if let Some(request) = panel.key(code) {
                             work.route(&mut panel, request);
@@ -1529,6 +1580,7 @@ fn run_status_screen() -> io::Result<()> {
                     PanelInput::Gps(status) => panel.set_gps(status),
                     PanelInput::Supply(mode) => panel.set_supply(mode),
                     PanelInput::TouchWake(on) => panel.set_touch_wake(on),
+                    PanelInput::Passcode(code) => panel.set_passcode(code),
                     PanelInput::GpuImage(image) => {
                         last_use = Instant::now();
                         panel.set_gpu_image(image);
@@ -1728,6 +1780,10 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                     say(format!("Touch: {err}"));
                 }
             }
+            Request::Passcode(code) => match set_passcode(Some(code.as_deref().unwrap_or("off"))) {
+                Ok(text) => say(capitalize(&text)),
+                Err(err) => say(format!("Passcode: {err}")),
+            },
             Request::Supply(mode) => match set_supply(Some(mode)) {
                 Ok(_) => say(format!("Supply: {}", mode.setting())),
                 Err(err) => say(format!("Supply failed: {err}")),
@@ -2190,6 +2246,7 @@ fn storage_and_network() {
             crate::network::DATA_READY.store(true, Ordering::Release);
             log("data: mounted");
             load_touch_wake();
+            load_passcode();
             if let Err(err) = start_persistent_log() {
                 log(&format!("log: not kept across restarts: {err}"));
             }
@@ -2457,6 +2514,10 @@ impl Platform for KernelPlatform {
 
     fn touch_wake(&self, on: Option<bool>) -> io::Result<String> {
         set_touch_wake(on)
+    }
+
+    fn passcode(&self, code: Option<&str>) -> io::Result<String> {
+        set_passcode(code)
     }
 
     fn radio(&self, command: crate::fm::Command) -> io::Result<String> {

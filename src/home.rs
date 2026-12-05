@@ -42,6 +42,7 @@ pub enum App {
     Bluetooth,
     Touch,
     Power,
+    Lock,
 }
 
 impl App {
@@ -60,6 +61,7 @@ impl App {
             App::Wifi | App::Bluetooth => (Rgb(0, 122, 255), WHITE),
             App::Touch => (Rgb(255, 45, 85), WHITE),
             App::Power => (Rgb(52, 199, 89), WHITE),
+            App::Lock => (Rgb(255, 59, 48), WHITE),
         }
     }
 }
@@ -227,6 +229,15 @@ fn symbol(app: App) -> Vec<(bool, Shape)> {
             add(rounded(52.0, 26.0, 57.0, 38.0, 1.5)),
             add(rounded(15.0, 25.0, 36.0, 39.0, 1.0)),
         ],
+        // A padlock: the shackle, the body, and a keyhole cut through it.
+        App::Lock => vec![
+            add(Shape::Arc { x: 32.0, y: 26.0, inner: 10.0, outer: 16.0, a0: 0.0, a1: 180.0 }),
+            add(rounded(16.0, 25.0, 22.0, 32.0, 0.0)),
+            add(rounded(42.0, 25.0, 48.0, 32.0, 0.0)),
+            add(rounded(11.0, 30.0, 53.0, 58.0, 6.0)),
+            cut(disc(32.0, 41.0, 4.5)),
+            cut(rounded(30.0, 41.0, 34.0, 50.0, 1.5)),
+        ],
     }
 }
 
@@ -345,13 +356,22 @@ pub fn symbol_only(canvas: &mut Canvas, app: App, x: u32, y: u32, size: u32, col
 
 /// Draws a time such as 21:07 in the large clock's characters, `height` tall.
 pub fn clock_text(canvas: &mut Canvas, x: u32, y: u32, height: u32, text: &str, color: Rgb) {
-    let gap = height / 10;
     let mut left = x;
     for character in text.chars() {
-        let grid = if character == ':' { COLON_GRID } else { DIGIT_GRID };
         draw_mask(canvas, Drawing::Clock(character, height), left, y, color);
-        left += (grid * height as f32 / DIGIT_HEIGHT).round() as u32 + gap;
+        left += clock_advance(character, height);
     }
+}
+
+/// How far a clock character moves the next one along, gap included.
+fn clock_advance(character: char, height: u32) -> u32 {
+    let grid = if character == ':' { COLON_GRID } else { DIGIT_GRID };
+    (grid * height as f32 / DIGIT_HEIGHT).round() as u32 + height / 10
+}
+
+/// How wide `clock_text` draws a text, without the gap after its last character.
+pub fn clock_text_width(text: &str, height: u32) -> u32 {
+    text.chars().map(|character| clock_advance(character, height)).sum::<u32>().saturating_sub(height / 10)
 }
 
 pub fn mix(a: Rgb, b: Rgb, amount: f32) -> Rgb {
@@ -465,7 +485,7 @@ impl Clock {
 
 /// The year, month and day of a count of days from 1 January 1970, after Howard
 /// Hinnant's civil_from_days.
-fn civil_date(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_date(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);
@@ -478,7 +498,8 @@ fn civil_date(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
-fn text_width(text: &str, scale: u32) -> u32 {
+/// How wide `Canvas::draw_text` draws a text at `scale`.
+pub fn text_width(text: &str, scale: u32) -> u32 {
     (text.chars().count() as u32 * CHAR_ADVANCE).saturating_sub(1) * scale
 }
 
@@ -487,7 +508,11 @@ fn text_width(text: &str, scale: u32) -> u32 {
 pub fn status_bar(canvas: &mut Canvas, width: u32, status: &Status) {
     let time = status.time.and_then(Clock::at).map_or_else(|| "--:--".to_string(), Clock::time_text);
     canvas.draw_text(30, 16, 3, &time, WHITE);
+    status_icons(canvas, width, status);
+}
 
+/// The right of the status bar only, for the lock screen, whose clock is large.
+pub fn status_icons(canvas: &mut Canvas, width: u32, status: &Status) {
     // The battery: an outline, filled as far as its level, and its cap.
     let body = Rect { x: width - 30 - 46, y: 15, width: 42, height: 21 };
     let percent = status.battery_percent.unwrap_or(0).min(100);
@@ -574,7 +599,7 @@ mod tests {
     fn every_symbol_covers_part_of_its_icon() {
         for app in [
             App::Camera, App::Console, App::Status, App::Settings, App::Radio, App::Gps, App::Level,
-            App::Devices, App::Gpu, App::Wifi, App::Bluetooth, App::Touch, App::Power,
+            App::Devices, App::Gpu, App::Wifi, App::Bluetooth, App::Touch, App::Power, App::Lock,
         ] {
             let mask = Mask::new(Drawing::Symbol(app, 64));
             let covered: u32 = mask.runs.iter().map(|(_, first, end)| end - first).sum();

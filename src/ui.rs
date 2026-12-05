@@ -96,10 +96,11 @@ const DOCK_APPS: [(App, Press); 4] = [
     (App::Settings, Press::OpenSettings),
 ];
 /// The settings page: one group of rows, each opening a page.
-const SETTINGS_ROWS: [(App, &str, Press); 4] = [
+const SETTINGS_ROWS: [(App, &str, Press); 5] = [
     (App::Wifi, "Wi-Fi", Press::OpenNetworks),
     (App::Bluetooth, "Bluetooth", Press::OpenBluetooth),
     (App::Touch, "Touch", Press::OpenTouch),
+    (App::Lock, "Passcode", Press::OpenPasscode),
     (App::Power, "Power", Press::OpenPower),
 ];
 const SETTINGS_TOP: u32 = 150;
@@ -138,6 +139,37 @@ fn home_slots() -> Vec<Slot> {
 
 fn settings_row(index: usize) -> Rect {
     Rect { x: 16, y: SETTINGS_TOP + index as u32 * SETTINGS_ROW, width: WIDTH - 32, height: SETTINGS_ROW }
+}
+
+/// The lock screen, after the iPhone's: a padlock, the date and a large clock at
+/// the top, and a bar to swipe up from at the bottom. A finger moved up this far
+/// opens it; while it moves, the date and clock rise with it, up to LOCK_LIFT.
+const UNLOCK_SWIPE: i32 = 120;
+const LOCK_LIFT: u32 = 150;
+const LOCK_SYMBOL: u32 = 44;
+const LOCK_DATE_Y: u32 = 150;
+const LOCK_CLOCK_Y: u32 = 196;
+const LOCK_CLOCK_HEIGHT: u32 = 160;
+const LOCK_HINT_Y: u32 = 872;
+const LOCK_BAR: Rect = Rect { x: WIDTH / 2 - 70, y: 926, width: 140, height: 8 };
+/// The passcode's digits, as on the iPhone's original four-digit passcode.
+pub const PASSCODE_LENGTH: usize = 4;
+/// The passcode page: a title, a dot per digit, a message, and round keys in
+/// three columns, the last row CANCEL, 0 and DELETE.
+const PASSCODE_TITLE_Y: u32 = 150;
+const PASSCODE_DOTS_Y: u32 = 232;
+const PASSCODE_MESSAGE_Y: u32 = 290;
+const KEYPAD_TOP: u32 = 420;
+const KEYPAD_ROW: u32 = 136;
+const KEYPAD_COLUMN: u32 = 160;
+const KEYPAD_RADIUS: u32 = 58;
+const KEYPAD_DIGIT: u32 = 48;
+/// A wrong passcode buzzes this long.
+const WRONG_BUZZ_MS: u32 = 250;
+
+/// Whether a text can be the passcode: PASSCODE_LENGTH digits.
+pub fn valid_passcode(code: &str) -> bool {
+    code.len() == PASSCODE_LENGTH && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 const PASSPHRASE_LIMIT: usize = 63;
@@ -199,6 +231,8 @@ pub enum Request {
     Supply(crate::supply::Mode),
     /// Lets a touch wake the screen or not, and keeps that choice.
     TouchWake(bool),
+    /// Sets the passcode that opens the lock screen, or with `None` removes it.
+    Passcode(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -238,6 +272,29 @@ enum Page {
     Touch,
     Settings,
     Status,
+    /// The lock screen, and the keypad that asks for the passcode.
+    Lock,
+    Passcode,
+    /// Settings: set, change or turn off the passcode.
+    PasscodeSettings,
+}
+
+/// What the passcode page asks for.
+#[derive(Clone, PartialEq, Debug)]
+enum PasscodeStep {
+    /// The passcode, to open the lock screen.
+    Unlock,
+    /// The passcode, before changing it or turning it off.
+    Current(Then),
+    /// A new passcode, then the same again.
+    New,
+    Confirm(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Then {
+    Change,
+    TurnOff,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -305,6 +362,14 @@ enum Press {
     ToggleTouchWake,
     OpenSettings,
     OpenStatus,
+    /// A key on the passcode page.
+    Digit(u8),
+    PasscodeDelete,
+    CancelPasscode,
+    OpenPasscode,
+    /// Sets a passcode, or changes the one set.
+    SetPasscode,
+    PasscodeOff,
 }
 
 struct Button {
@@ -348,7 +413,14 @@ fn opener(page: Page) -> Option<Press> {
         Page::Touch => Press::OpenTouch,
         Page::Settings => Press::OpenSettings,
         Page::Status => Press::OpenStatus,
-        Page::Home | Page::ConfirmRestart | Page::ConfirmPowerOff | Page::ConfirmForget | Page::Keyboard => return None,
+        Page::PasscodeSettings => Press::OpenPasscode,
+        Page::Home
+        | Page::ConfirmRestart
+        | Page::ConfirmPowerOff
+        | Page::ConfirmForget
+        | Page::Keyboard
+        | Page::Lock
+        | Page::Passcode => return None,
     })
 }
 
@@ -405,6 +477,15 @@ pub struct Ui {
     touch_wake: bool,
     /// What opens the page used before this one, for the RECENT touch key.
     previous: Option<Press>,
+    /// The page that opening the lock screen goes to.
+    resume: Page,
+    /// The passcode that opens the lock screen, if one is set.
+    passcode: Option<String>,
+    /// What the passcode page asks for, and the digits entered on it so far.
+    passcode_step: PasscodeStep,
+    entered: String,
+    /// Where a finger came down on the lock screen, to swipe up from.
+    swipe_from: Option<(i32, i32)>,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -449,6 +530,11 @@ impl Default for Ui {
             supply: crate::supply::Mode::default(),
             touch_wake: true,
             previous: None,
+            resume: Page::Home,
+            passcode: None,
+            passcode_step: PasscodeStep::Unlock,
+            entered: String::new(),
+            swipe_from: None,
         }
     }
 }
@@ -503,6 +589,86 @@ impl Ui {
         self.touch_wake = on;
     }
 
+    /// The passcode, once read or set. Never shown or logged.
+    pub fn set_passcode(&mut self, code: Option<String>) {
+        self.passcode = code.filter(|code| valid_passcode(code));
+    }
+
+    /// Whether the lock screen, or the passcode that opens it, shows.
+    fn locked(&self) -> bool {
+        self.page == Page::Lock || (self.page == Page::Passcode && self.passcode_step == PasscodeStep::Unlock)
+    }
+
+    /// Swiping up on the lock screen: the passcode page if a passcode is set, else
+    /// the page the phone was locked on.
+    fn swipe_up(&mut self) {
+        self.message.clear();
+        self.entered.clear();
+        if self.passcode.is_some() {
+            self.page = Page::Passcode;
+            self.passcode_step = PasscodeStep::Unlock;
+        } else {
+            self.unlock();
+        }
+    }
+
+    fn unlock(&mut self) {
+        self.page = self.resume;
+        self.resume = Page::Home;
+        self.entered.clear();
+        self.message.clear();
+    }
+
+    /// A digit on the passcode page. The last digit checks the passcode, or keeps a
+    /// new one; a wrong one buzzes.
+    fn passcode_digit(&mut self, digit: u8) -> Option<Request> {
+        if self.page != Page::Passcode || self.entered.len() >= PASSCODE_LENGTH {
+            return None;
+        }
+        self.entered.push(char::from(b'0' + digit));
+        if self.entered.len() < PASSCODE_LENGTH {
+            self.message.clear();
+            return None;
+        }
+        let entered = std::mem::take(&mut self.entered);
+        let wrong = Some(Request::Hardware(devices::Command::Vibrate(WRONG_BUZZ_MS)));
+        match self.passcode_step.clone() {
+            PasscodeStep::Unlock if self.passcode.as_deref() == Some(entered.as_str()) => self.unlock(),
+            PasscodeStep::Current(then) if self.passcode.as_deref() == Some(entered.as_str()) => match then {
+                Then::Change => {
+                    self.passcode_step = PasscodeStep::New;
+                    self.message.clear();
+                }
+                Then::TurnOff => {
+                    self.page = Page::PasscodeSettings;
+                    self.passcode_step = PasscodeStep::Unlock;
+                    self.message = "Turning off...".to_string();
+                    return Some(Request::Passcode(None));
+                }
+            },
+            PasscodeStep::Unlock | PasscodeStep::Current(_) => {
+                self.message = "Wrong passcode".to_string();
+                return wrong;
+            }
+            PasscodeStep::New => {
+                self.passcode_step = PasscodeStep::Confirm(entered);
+                self.message.clear();
+            }
+            PasscodeStep::Confirm(first) if first == entered => {
+                self.page = Page::PasscodeSettings;
+                self.passcode_step = PasscodeStep::Unlock;
+                self.message = "Setting...".to_string();
+                return Some(Request::Passcode(Some(entered)));
+            }
+            PasscodeStep::Confirm(_) => {
+                self.passcode_step = PasscodeStep::New;
+                self.message = "Did not match, try again".to_string();
+                return wrong;
+            }
+        }
+        None
+    }
+
     pub fn set_gps(&mut self, status: crate::gps::Status) {
         self.gps = status;
     }
@@ -516,6 +682,21 @@ impl Ui {
     pub fn key(&mut self, code: u16) -> Option<Request> {
         if let Some(name) = devices::key_name(code) {
             self.last_key = Some(name);
+        }
+        // Locked, HOME opens the lock screen as a swipe would, BACK returns to it
+        // from the passcode, and RECENT does nothing.
+        if self.locked() {
+            match devices::key_action(code) {
+                KeyAction::Home if self.page == Page::Lock => {
+                    self.swipe_up();
+                    return None;
+                }
+                KeyAction::Home | KeyAction::Back if self.page == Page::Passcode => {
+                    return self.act(Press::CancelPasscode);
+                }
+                KeyAction::Home | KeyAction::Back | KeyAction::Recent => return None,
+                _ => {}
+            }
         }
         match devices::key_action(code) {
             KeyAction::VolumeUp | KeyAction::VolumeDown => {
@@ -628,12 +809,20 @@ impl Ui {
     /// Back to the home page, without anything typed. Used when the screen turns off,
     /// so that a passphrase does not stay on the panel.
     pub fn reset(&mut self) {
-        // These pages hold nothing typed, and their hardware keeps running.
-        if !matches!(self.page, Page::Gps | Page::Radio) {
-            let page = self.page;
-            self.page = Page::Home;
-            self.left(page);
+        if !self.locked() {
+            // These pages hold nothing typed, and their hardware keeps running, so
+            // opening the lock screen returns to them.
+            if !matches!(self.page, Page::Gps | Page::Radio) {
+                let page = self.page;
+                self.page = Page::Home;
+                self.left(page);
+            }
+            self.resume = self.page;
         }
+        self.page = Page::Lock;
+        self.passcode_step = PasscodeStep::Unlock;
+        self.entered.clear();
+        self.swipe_from = None;
         self.pressed = None;
         self.finger_down = false;
         self.message.clear();
@@ -670,6 +859,9 @@ impl Ui {
                 if !self.finger_down {
                     self.finger_down = true;
                     self.pressed = self.press_at(position);
+                    if self.page == Page::Lock {
+                        self.swipe_from = Some(position);
+                    }
                     // On the console's text, a finger drags the view instead.
                     let text_bottom = if self.console_keys { TERMINAL_KEYS_TOP } else { HEIGHT };
                     if self.page == Page::Console
@@ -692,6 +884,12 @@ impl Ui {
             None => {
                 self.finger_down = false;
                 self.drag = None;
+                if let Some((_, from)) = self.swipe_from.take() {
+                    if self.page == Page::Lock && from - self.position.1 >= UNLOCK_SWIPE {
+                        self.swipe_up();
+                    }
+                    return None;
+                }
                 let pressed = self.pressed.take()?;
                 if self.press_at(self.position) == Some(pressed) {
                     self.act(pressed)
@@ -747,7 +945,9 @@ impl Ui {
     /// What the BACK touch key does: what the page's own BACK or CANCEL did.
     fn back_press(&self) -> Option<Press> {
         Some(match self.page {
-            Page::Home => return None,
+            Page::Home | Page::Lock => return None,
+            Page::Passcode => Press::CancelPasscode,
+            Page::PasscodeSettings => Press::OpenSettings,
             Page::ConfirmRestart | Page::ConfirmPowerOff => Press::OpenPower,
             Page::ConfirmForget => Press::OpenNetworksList,
             Page::Keyboard => Press::CancelKeyboard,
@@ -888,6 +1088,27 @@ impl Ui {
                 return Some(Request::Supply(next));
             }
             Press::OpenTouch => self.page = Page::Touch,
+            Press::Digit(digit) => return self.passcode_digit(digit),
+            Press::PasscodeDelete => {
+                self.entered.pop();
+            }
+            Press::CancelPasscode => {
+                self.entered.clear();
+                self.page = if self.passcode_step == PasscodeStep::Unlock { Page::Lock } else { Page::PasscodeSettings };
+                self.passcode_step = PasscodeStep::Unlock;
+            }
+            Press::OpenPasscode => self.page = Page::PasscodeSettings,
+            Press::SetPasscode | Press::PasscodeOff => {
+                let then = if press == Press::SetPasscode { Then::Change } else { Then::TurnOff };
+                self.passcode_step = match (&self.passcode, then) {
+                    (Some(_), then) => PasscodeStep::Current(then),
+                    (None, Then::Change) => PasscodeStep::New,
+                    // Already off.
+                    (None, Then::TurnOff) => return None,
+                };
+                self.entered.clear();
+                self.page = Page::Passcode;
+            }
             Press::OpenSettings => self.page = Page::Settings,
             Press::OpenStatus => self.page = Page::Status,
             Press::ToggleTouchWake => return Some(Request::TouchWake(!self.touch_wake)),
@@ -995,7 +1216,18 @@ impl Ui {
             Page::Settings => {
                 SETTINGS_ROWS.iter().enumerate().map(|(index, &(_, _, press))| Button::new(settings_row(index), "", press)).collect()
             }
-            Page::Status => Vec::new(),
+            Page::Status | Page::Lock => Vec::new(),
+            Page::Passcode => keypad_buttons(),
+            Page::PasscodeSettings => {
+                if self.passcode.is_some() {
+                    vec![
+                        Button::new(FIRST_ACTION, "CHANGE PASSCODE", Press::SetPasscode),
+                        Button::new(SECOND_ACTION, "TURN OFF", Press::PasscodeOff).danger(),
+                    ]
+                } else {
+                    vec![Button::new(FIRST_ACTION, "SET PASSCODE", Press::SetPasscode)]
+                }
+            }
             Page::Gpu => {
                 let deeper = if self.gpu_view + 1 == crate::gpu::VIEWS.len() { "START" } else { "DEEPER" };
                 vec![Button::new(BOTTOM_ROW, deeper, Press::GpuNext)]
@@ -1228,6 +1460,19 @@ impl Ui {
         };
         match self.page {
             Page::Home => self.render_home(canvas, status),
+            Page::Lock => self.render_lock(canvas, status),
+            Page::Passcode => self.render_passcode(canvas, status),
+            Page::PasscodeSettings => {
+                title(canvas, "PASSCODE");
+                let note: &[&str] = if self.passcode.is_some() {
+                    &["Swiping up on the", "lock screen asks for", "the passcode."]
+                } else {
+                    &["Swiping up on the", "lock screen opens", "the phone."]
+                };
+                for (index, line) in note.iter().enumerate() {
+                    canvas.draw_text(MARGIN, CONFIRM_ACTION.y + index as u32 * 40, TEXT_MEDIUM, line, FOREGROUND);
+                }
+            }
             Page::Settings => self.render_settings(canvas, status),
             Page::Status => screen::draw(canvas, WIDTH, HEIGHT - MARGIN, status),
             Page::Power => {
@@ -1284,7 +1529,7 @@ impl Ui {
             Page::Gpu => self.render_gpu(canvas),
         }
         for button in self.buttons() {
-            if matches!(self.page, Page::Home | Page::Settings) {
+            if matches!(self.page, Page::Home | Page::Settings | Page::Passcode) {
                 break;
             }
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -1292,7 +1537,9 @@ impl Ui {
             canvas.draw_text_centered(button.area, button.scale, &button.label, FOREGROUND);
         }
         // The console has no message line: its text starts under the title.
-        if !self.message.is_empty() && !matches!(self.page, Page::Home | Page::Console | Page::Settings | Page::Status) {
+        if !self.message.is_empty()
+            && !matches!(self.page, Page::Home | Page::Console | Page::Settings | Page::Status | Page::Lock | Page::Passcode)
+        {
             let y = if self.page == Page::Keyboard { KEYBOARD_MESSAGE_Y } else { MESSAGE_Y };
             canvas.draw_text(MARGIN, y, TEXT_SMALL, &fit(&self.message, WIDTH - 2 * MARGIN, TEXT_SMALL), ACCENT);
         }
@@ -1309,6 +1556,71 @@ impl Ui {
             if let Some(name) = slot.name {
                 let column = Rect { x: x - (COLUMN - ICON) / 2, y: y + ICON + 12, width: COLUMN, height: 14 };
                 home::label(canvas, column, name);
+            }
+        }
+    }
+
+    /// The lock screen. While a finger swipes up, the date and clock rise with it.
+    fn render_lock(&self, canvas: &mut Canvas, status: &Status) {
+        home::draw_wallpaper(canvas, WIDTH, HEIGHT);
+        home::status_icons(canvas, WIDTH, status);
+        let lift = match self.swipe_from {
+            Some((_, from)) if self.finger_down => (from - self.position.1).clamp(0, LOCK_LIFT as i32) as u32,
+            _ => 0,
+        };
+        home::symbol_only(canvas, App::Lock, (WIDTH - LOCK_SYMBOL) / 2, 66, LOCK_SYMBOL, home::WHITE);
+        let clock = status.time.and_then(home::Clock::at);
+        let date = clock.map_or_else(|| "Waiting for network time".to_string(), home::Clock::date_text);
+        centered_text(canvas, LOCK_DATE_Y - lift, TEXT_MEDIUM, &date, home::WHITE);
+        let time = clock.map_or_else(|| "--:--".to_string(), home::Clock::time_text);
+        let time_x = (WIDTH - home::clock_text_width(&time, LOCK_CLOCK_HEIGHT)) / 2;
+        home::clock_text(canvas, time_x, LOCK_CLOCK_Y - lift, LOCK_CLOCK_HEIGHT, &time, home::WHITE);
+        if let Some(percent) = status.battery_percent.filter(|_| status.charging) {
+            let y = LOCK_CLOCK_Y + LOCK_CLOCK_HEIGHT + 28 - lift;
+            centered_text(canvas, y, TEXT_SMALL, &format!("Charging, {percent}%"), home::WHITE);
+        }
+        let hint = if self.passcode.is_some() { "Swipe up to unlock" } else { "Swipe up to open" };
+        centered_text(canvas, LOCK_HINT_Y, TEXT_SMALL, hint, home::mix(home::WHITE, Rgb(0, 0, 0), 0.2));
+        home::rounded_box(canvas, LOCK_BAR, LOCK_BAR.height / 2, |_| home::WHITE);
+    }
+
+    /// The passcode page: the wallpaper darkened, a dot per digit, and round keys
+    /// that let it show through.
+    fn render_passcode(&self, canvas: &mut Canvas, status: &Status) {
+        for y in 0..HEIGHT {
+            canvas.fill(Rect { x: 0, y, width: WIDTH, height: 1 }, dim_wallpaper(y));
+        }
+        home::status_bar(canvas, WIDTH, status);
+        let prompt = match self.passcode_step {
+            PasscodeStep::Unlock => "Enter Passcode",
+            PasscodeStep::Current(_) => "Enter your passcode",
+            PasscodeStep::New => "Enter a new passcode",
+            PasscodeStep::Confirm(_) => "Enter it again",
+        };
+        centered_text(canvas, PASSCODE_TITLE_Y, TEXT_MEDIUM, prompt, home::WHITE);
+        let spacing = 48;
+        let first = WIDTH / 2 - spacing * (PASSCODE_LENGTH as u32 - 1) / 2;
+        for index in 0..PASSCODE_LENGTH {
+            let dot = Rect { x: first + index as u32 * spacing - 11, y: PASSCODE_DOTS_Y - 11, width: 22, height: 22 };
+            home::rounded_box(canvas, dot, 11, |_| home::WHITE);
+            if index >= self.entered.len() {
+                home::rounded_box(canvas, dot.inset(2), 9, dim_wallpaper);
+            }
+        }
+        if !self.message.is_empty() {
+            centered_text(canvas, PASSCODE_MESSAGE_Y, TEXT_SMALL, &self.message, home::WHITE);
+        }
+        for button in keypad_buttons() {
+            let pressed = self.pressed == Some(button.press);
+            if let Press::Digit(_) = button.press {
+                let amount = if pressed { 0.55 } else { 0.18 };
+                home::rounded_box(canvas, button.area, KEYPAD_RADIUS, |y| home::mix(dim_wallpaper(y), home::WHITE, amount));
+                let x = button.area.x + (button.area.width - home::clock_text_width(&button.label, KEYPAD_DIGIT)) / 2;
+                let y = button.area.y + (button.area.height - KEYPAD_DIGIT) / 2;
+                home::clock_text(canvas, x, y, KEYPAD_DIGIT, &button.label, home::WHITE);
+            } else {
+                let color = if pressed { home::GREY } else { home::WHITE };
+                canvas.draw_text_centered(button.area, TEXT_MEDIUM, &button.label, color);
             }
         }
     }
@@ -1341,6 +1653,8 @@ impl Ui {
                 Press::OpenBluetooth => "Off".to_string(),
                 Press::OpenTouch if self.touch_wake => "Tap to wake".to_string(),
                 Press::OpenTouch => "No tap wake".to_string(),
+                Press::OpenPasscode if self.passcode.is_some() => "On".to_string(),
+                Press::OpenPasscode => "Off".to_string(),
                 _ => self.supply.label(),
             };
             let chevron_x = row.x + row.width - 34;
@@ -1663,6 +1977,32 @@ fn ring(canvas: &mut Canvas, cx: u32, cy: u32, radius: u32, color: Rgb) {
     fill_disc(canvas, cx, cy, radius - 3, PANEL);
 }
 
+/// The passcode page's keys: 1 to 9 in rows of three, then CANCEL, 0 and DELETE.
+fn keypad_buttons() -> Vec<Button> {
+    let key = |column: u32, row: u32, label: &str, press: Press| {
+        let x = WIDTH / 2 - KEYPAD_COLUMN + column * KEYPAD_COLUMN;
+        let y = KEYPAD_TOP + row * KEYPAD_ROW;
+        let side = KEYPAD_RADIUS * 2;
+        Button::new(Rect { x: x - KEYPAD_RADIUS, y: y - KEYPAD_RADIUS, width: side, height: side }, label, press)
+    };
+    let mut keys: Vec<Button> =
+        (1..=9u8).map(|digit| key(u32::from(digit - 1) % 3, u32::from(digit - 1) / 3, &digit.to_string(), Press::Digit(digit))).collect();
+    keys.push(key(0, 3, "Cancel", Press::CancelPasscode));
+    keys.push(key(1, 3, "0", Press::Digit(0)));
+    keys.push(key(2, 3, "Delete", Press::PasscodeDelete));
+    keys
+}
+
+/// The wallpaper, darkened behind the passcode's keys.
+fn dim_wallpaper(y: u32) -> Rgb {
+    home::mix(home::wallpaper(y, HEIGHT), Rgb(0, 0, 0), 0.45)
+}
+
+fn centered_text(canvas: &mut Canvas, y: u32, scale: u32, text: &str, color: Rgb) {
+    let text = fit(text, WIDTH, scale);
+    canvas.draw_text(WIDTH.saturating_sub(home::text_width(&text, scale)) / 2, y, scale, &text, color);
+}
+
 fn title(canvas: &mut Canvas, text: &str) {
     canvas.draw_text(MARGIN, 26, TEXT_LARGE, text, ACCENT);
 }
@@ -1692,6 +2032,20 @@ mod tests {
             .find(|button| button.press == press)
             .unwrap_or_else(|| panic!("no button {press:?} on {:?}", ui.page));
         tap(ui, (button.area.x + 2) as i32, (button.area.y + 2) as i32)
+    }
+
+    fn swipe_up(ui: &mut Ui) {
+        ui.touch(Some((270, 900)));
+        ui.touch(Some((270, 600)));
+        assert!(ui.touch(None).is_none());
+    }
+
+    fn enter(ui: &mut Ui, code: &str) -> Option<Request> {
+        let mut last = None;
+        for digit in code.bytes() {
+            last = tap_button(ui, Press::Digit(digit - b'0'));
+        }
+        last
     }
 
     fn type_text(ui: &mut Ui, text: &str) {
@@ -1833,6 +2187,8 @@ mod tests {
         ui.set_gps(Status { on: true, ..Status::default() });
         assert!(ui.keeps_screen_on());
         ui.reset();
+        assert_eq!(ui.page, Page::Lock);
+        swipe_up(&mut ui);
         assert_eq!(ui.page, Page::Gps);
         assert!(matches!(tap_button(&mut ui, Press::GpsPower), Some(Request::Gps(Command::Off))));
     }
@@ -1932,7 +2288,10 @@ mod tests {
             accuracy: Some(8.0),
         };
         ui.gpu_image = Some(photo::Rgb { width: 512, height: 512, data: (0..512 * 512 * 3).map(|i| (i % 251) as u8).collect() });
-        for (page, name) in [(Page::Home, "home"), (Page::Settings, "settings"), (Page::Status, "status"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps"), (Page::Gpu, "gpu")] {
+        ui.passcode = Some("1234".to_string());
+        ui.entered = "12".to_string();
+        ui.message = "Wrong passcode".to_string();
+        for (page, name) in [(Page::Lock, "lock"), (Page::Passcode, "passcode"), (Page::Home, "home"), (Page::Settings, "settings"), (Page::Status, "status"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps"), (Page::Gpu, "gpu")] {
             ui.page = page;
             ui.render(&mut canvas, &status);
             let bytes = (format.bits_per_pixel / 8) as usize;
@@ -1949,6 +2308,108 @@ mod tests {
             let image = photo::Rgb { width: format.width as usize, height: format.height as usize, data };
             std::fs::write(std::env::temp_dir().join(format!("j2-{name}.jpg")), photo::encode_jpeg(&image, 90)).unwrap();
         }
+    }
+
+    #[test]
+    fn the_screen_turning_off_locks_and_a_swipe_up_opens() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenLevel);
+        ui.reset();
+        assert_eq!(ui.page, Page::Lock);
+        // A tap, a short swipe and a swipe down do not open it.
+        tap(&mut ui, 270, 500);
+        ui.touch(Some((270, 900)));
+        ui.touch(Some((270, 850)));
+        ui.touch(None);
+        ui.touch(Some((270, 300)));
+        ui.touch(Some((270, 800)));
+        ui.touch(None);
+        assert_eq!(ui.page, Page::Lock);
+        // Locked again before opening, it still opens on the page it was locked on.
+        ui.reset();
+        swipe_up(&mut ui);
+        assert_eq!(ui.page, Page::Home);
+        // RECENT still goes back to the page used before locking.
+        assert!(matches!(ui.key(254), Some(Request::Level(true))));
+    }
+
+    #[test]
+    fn keys_do_not_get_past_the_lock_screen() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenSettings);
+        ui.reset();
+        assert!(ui.key(158).is_none());
+        assert!(ui.key(254).is_none());
+        assert_eq!(ui.page, Page::Lock);
+        // HOME opens it as a swipe would.
+        ui.key(172);
+        assert_eq!(ui.page, Page::Home);
+
+        ui.passcode = Some("2580".to_string());
+        ui.reset();
+        ui.key(172);
+        assert_eq!(ui.page, Page::Passcode);
+        assert!(ui.key(254).is_none());
+        ui.key(172);
+        assert_eq!(ui.page, Page::Lock);
+        ui.key(172);
+        ui.key(158);
+        assert_eq!(ui.page, Page::Lock);
+    }
+
+    #[test]
+    fn a_passcode_opens_the_lock_screen() {
+        let mut ui = Ui { passcode: Some("2580".to_string()), ..Ui::default() };
+        tap_button(&mut ui, Press::OpenCamera);
+        ui.reset();
+        swipe_up(&mut ui);
+        assert_eq!(ui.page, Page::Passcode);
+        assert!(matches!(enter(&mut ui, "1111"), Some(Request::Hardware(devices::Command::Vibrate(_)))));
+        assert_eq!((ui.page, ui.message.as_str(), ui.entered.as_str()), (Page::Passcode, "Wrong passcode", ""));
+        enter(&mut ui, "25");
+        tap_button(&mut ui, Press::PasscodeDelete);
+        assert_eq!(ui.entered, "2");
+        assert!(enter(&mut ui, "580").is_none());
+        assert_eq!(ui.page, Page::Home);
+        // Nothing typed stays for the next time.
+        ui.reset();
+        swipe_up(&mut ui);
+        enter(&mut ui, "25");
+        ui.reset();
+        assert_eq!((ui.page, ui.entered.as_str()), (Page::Lock, ""));
+        swipe_up(&mut ui);
+        tap_button(&mut ui, Press::CancelPasscode);
+        assert_eq!(ui.page, Page::Lock);
+    }
+
+    #[test]
+    fn a_passcode_is_set_twice_and_changed_only_with_the_old_one() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenPasscode);
+        assert_eq!(ui.page, Page::PasscodeSettings);
+        assert!(ui.buttons().iter().all(|button| button.press != Press::PasscodeOff));
+        tap_button(&mut ui, Press::SetPasscode);
+        assert_eq!(ui.passcode_step, PasscodeStep::New);
+        enter(&mut ui, "1234");
+        assert!(matches!(enter(&mut ui, "1235"), Some(Request::Hardware(_))));
+        assert_eq!(ui.passcode_step, PasscodeStep::New);
+        enter(&mut ui, "1234");
+        let Some(Request::Passcode(Some(code))) = enter(&mut ui, "1234") else { panic!("not set") };
+        assert_eq!((code.as_str(), ui.page), ("1234", Page::PasscodeSettings));
+        ui.set_passcode(Some(code));
+
+        // Changing it asks for it first.
+        tap_button(&mut ui, Press::SetPasscode);
+        assert!(matches!(enter(&mut ui, "9999"), Some(Request::Hardware(_))));
+        enter(&mut ui, "1234");
+        assert_eq!(ui.passcode_step, PasscodeStep::New);
+        tap_button(&mut ui, Press::CancelPasscode);
+        assert_eq!(ui.page, Page::PasscodeSettings);
+        tap_button(&mut ui, Press::PasscodeOff);
+        assert!(matches!(enter(&mut ui, "1234"), Some(Request::Passcode(None))));
+        assert_eq!(ui.page, Page::PasscodeSettings);
+        ui.set_passcode(Some("12a4".to_string()));
+        assert_eq!(ui.passcode, None);
     }
 
     #[test]
@@ -2137,7 +2598,7 @@ mod tests {
         type_text(&mut ui, "secret");
         ui.reset();
         assert!(ui.typed.is_empty());
-        assert_eq!(ui.page, Page::Home);
+        assert_eq!((ui.page, ui.resume), (Page::Lock, Page::Home));
     }
 
     #[test]
@@ -2214,6 +2675,12 @@ mod tests {
             Page::Radio,
             Page::Gps,
             Page::Gpu,
+            Page::Touch,
+            Page::Settings,
+            Page::Status,
+            Page::Lock,
+            Page::Passcode,
+            Page::PasscodeSettings,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -2274,7 +2741,7 @@ mod tests {
         assert!(PHOTO_AREA.y > MESSAGE_Y + CHAR_HEIGHT * TEXT_SMALL && !PHOTO_AREA.overlaps(BOTTOM_ROW));
         ui.reset();
         assert!(ui.photo.is_none());
-        assert_eq!(ui.page, Page::Home);
+        assert_eq!((ui.page, ui.resume), (Page::Lock, Page::Home));
     }
 
     #[test]
@@ -2373,7 +2840,7 @@ mod tests {
         ui.terminal_output(b"# ls /data\r\nalpine  j2\r\n# ");
         assert_eq!(ui.terminal.lines()[1].iter().map(|cell| cell.character).collect::<String>(), "alpine  j2");
         ui.reset();
-        assert_eq!(ui.page, Page::Home);
+        assert_eq!((ui.page, ui.resume), (Page::Lock, Page::Home));
         assert_eq!(ui.terminal.lines().len(), 3);
         // The init's own notes, such as that the shell ended, go on a line of their own.
         ui.terminal_note("[ended]");

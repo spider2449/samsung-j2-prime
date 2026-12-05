@@ -55,6 +55,8 @@ const HELP: &str = "commands:
                         it) to 4 (deepest), and say how long it took
   gps [on|off]          the GPS receiver's report, or start or stop it;
                         the first fix takes a minute or more outdoors
+  passcode              say whether the lock screen asks for a passcode
+  passcode DIGITS|off   set the lock screen's 4-digit passcode, or turn it off
   ui tap X Y            act as if the screen were touched at X Y
   ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
   power                 how the phone takes its power
@@ -121,6 +123,9 @@ pub trait Platform {
     /// Lets a touch wake the screen or not and keeps that choice, or with `None`
     /// describes it.
     fn touch_wake(&self, on: Option<bool>) -> io::Result<String>;
+    /// Sets the lock screen's passcode, removes it with `Some("off")`, or with
+    /// `None` says whether one is set. Never shows the passcode.
+    fn passcode(&self, code: Option<&str>) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -205,6 +210,8 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
         ("touch", "wake") => report(out, platform.touch_wake(None)),
         ("touch", "wake on") => report(out, platform.touch_wake(Some(true))),
         ("touch", "wake off") => report(out, platform.touch_wake(Some(false))),
+        ("passcode", "") => report(out, platform.passcode(None)),
+        ("passcode", code) => report(out, platform.passcode(Some(code))),
         ("alpine", "") => writeln!(out, "usage: alpine LINE"),
         ("alpine", rest) => match platform.run_alpine(rest) {
             Ok(bytes) => {
@@ -448,6 +455,10 @@ mod tests {
             Ok(format!("touch wake {on:?}"))
         }
 
+        fn passcode(&self, code: Option<&str>) -> io::Result<String> {
+            Ok(format!("passcode {code:?}"))
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
@@ -590,6 +601,17 @@ mod tests {
         assert!(session("touch wake on\n", &fake).contains("touch wake Some(true)"));
         assert!(session("touch wake off\n", &fake).contains("touch wake Some(false)"));
         assert!(session("touch wake maybe\n", &fake).contains("unknown command"));
+    }
+
+    #[test]
+    fn passcode_takes_digits_or_off() {
+        let fake = Fake::default();
+        assert!(session("passcode
+", &fake).contains("passcode None"));
+        assert!(session("passcode 1234
+", &fake).contains("passcode Some(\"1234\")"));
+        assert!(session("passcode off
+", &fake).contains("passcode Some(\"off\")"));
     }
 
     #[test]
