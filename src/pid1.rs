@@ -179,7 +179,15 @@ const NETWORK_LIMIT_TEST: Option<&str> = option_env!("J2_NETWORK_LIMIT_S");
 /// `service.wcn.driver.ready`, which a property service would normally get from
 /// `wmt_loader`.
 const PROPERTY_AREA: &str = "/dev/__properties__";
-const STOCK_PROPERTIES: &[(&str, &str)] = &[("ro.build.type", "user"), ("service.wcn.driver.ready", "yes")];
+const STOCK_PROPERTIES: &[(&str, &str)] = &[
+    ("ro.build.type", "user"),
+    ("service.wcn.driver.ready", "yes"),
+    // The GPS daemon picks its settings by this; Android's launcher sets it.
+    ("persist.mtk.wcn.combo.chipid", "0x0321"),
+    // Without it the GPS daemon waits 10 s, then runs without the receiver's
+    // calibration from nvdata and hears no satellites.
+    ("service.nvram_init", "Ready"),
+];
 
 /// The framebuffer, `mtkfb`: 540x960 at 32 bits, three pages in a 544-pixel stride.
 const FB_SYSFS_DEV: &str = "/sys/class/graphics/fb0/dev";
@@ -700,8 +708,9 @@ fn log_tail() -> String {
 
 /// Partitions made as /dev/NAME nodes, for the console and for mounting /system and
 /// /data. Only `userdata` is written to, through the filesystem mounted on /data.
-/// `EFS` holds the Wi-Fi MAC address and is mounted read-only.
-const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata", "EFS"];
+/// `EFS` holds the Wi-Fi MAC address and is mounted read-only. `nvdata` holds the
+/// GPS calibration and is mounted read-only when GPS starts.
+const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata", "EFS", "nvdata"];
 
 static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 /// Held for reading while a child is waited for, so that the reaper, which takes
@@ -753,6 +762,8 @@ enum PanelInput {
     Devices(crate::devices::Snapshot),
     /// The radio's state after a command.
     Radio(crate::fm::Status),
+    /// The GPS receiver's latest report.
+    Gps(crate::gps::Status),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1408,6 +1419,7 @@ fn run_status_screen() -> io::Result<()> {
                         VOLUME.store(panel.volume(), Ordering::Release);
                     }
                     PanelInput::Radio(status) => panel.set_radio(status),
+                    PanelInput::Gps(status) => panel.set_gps(status),
                     PanelInput::Devices(snapshot) => {
                         if work.devices.is_some() {
                             panel.set_devices(snapshot);
@@ -1469,6 +1481,9 @@ fn run_status_screen() -> io::Result<()> {
             let on = SCREEN_ON.load(Ordering::Acquire);
             if on && !was_on {
                 // Turned on by the power key or the console.
+                last_use = Instant::now();
+            }
+            if panel.keeps_screen_on() {
                 last_use = Instant::now();
             }
             if on && last_use.elapsed() >= SCREEN_TIMEOUT {
@@ -1562,6 +1577,10 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
             Request::Hardware(command) => match hardware_command(command) {
                 Ok(text) => say(capitalize(&text)),
                 Err(err) => say(format!("Failed: {err}")),
+            },
+            Request::Gps(command) => match gps_command(command) {
+                Ok(status) => say(status.text()),
+                Err(err) => say(format!("GPS: {err}")),
             },
             Request::Radio(command) => match radio_command(command) {
                 Ok(status) => {
@@ -1731,6 +1750,13 @@ fn run_power_key() -> io::Result<()> {
 
 /// The volume the panel shows, for sounds started from the console too.
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::audio::DEFAULT_VOLUME);
+
+/// Runs a GPS command; while it runs, its reports reach the panel.
+fn gps_command(command: crate::gps::Command) -> io::Result<crate::gps::Status> {
+    let status = crate::gps::command(command, |status| send_to_panel(PanelInput::Gps(status)))?;
+    send_to_panel(PanelInput::Gps(status.clone()));
+    Ok(status)
+}
 
 /// Runs a radio command at the panel's volume, on the headset when one is in.
 fn radio_command(command: crate::fm::Command) -> io::Result<crate::fm::Status> {
@@ -2221,6 +2247,10 @@ impl Platform for KernelPlatform {
 
     fn hardware(&self, command: crate::devices::Command) -> io::Result<String> {
         hardware_command(command)
+    }
+
+    fn gps(&self, command: crate::gps::Command) -> io::Result<String> {
+        gps_command(command).map(|status| status.text())
     }
 
     fn radio(&self, command: crate::fm::Command) -> io::Result<String> {

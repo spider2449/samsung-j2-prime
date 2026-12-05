@@ -48,6 +48,8 @@ const HELP: &str = "commands:
   fm on [MHZ] | off     the radio, at MHZ or the last frequency; the
                         headset cable is its antenna
   fm tune MHZ | seek up|down | output speaker|headset
+  gps [on|off]          the GPS receiver's report, or start or stop it;
+                        the first fix takes a minute or more outdoors
   ui tap X Y            act as if the screen were touched at X Y
   ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
   reboot [TARGET]       restart; TARGET download or recovery
@@ -94,6 +96,8 @@ pub trait Platform {
     fn web_password(&self, password: Option<&str>) -> io::Result<String>;
     /// Runs a hardware command: the vibrator, torch, sensors, sound or SD card.
     fn hardware(&self, command: crate::devices::Command) -> io::Result<String>;
+    /// Runs a GPS command and describes the receiver after it.
+    fn gps(&self, command: crate::gps::Command) -> io::Result<String>;
     /// Runs a radio command and describes the radio after it.
     fn radio(&self, command: crate::fm::Command) -> io::Result<String>;
 }
@@ -222,6 +226,10 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
             ["password"] => report(out, platform.web_password(None)),
             ["password", password] => report(out, platform.web_password(Some(password))),
             _ => writeln!(out, "usage: web password [NEW|off]"),
+        },
+        ("gps", args) => match crate::gps::parse_command(&args.split_whitespace().collect::<Vec<_>>()) {
+            Some(command) => report(out, platform.gps(command)),
+            None => writeln!(out, "{}", crate::gps::USAGE),
         },
         ("fm", args) => match crate::fm::parse_command(&args.split_whitespace().collect::<Vec<_>>()) {
             Some(command) => report(out, platform.radio(command)),
@@ -384,6 +392,10 @@ mod tests {
             Ok(format!("radio {command:?}"))
         }
 
+        fn gps(&self, command: crate::gps::Command) -> io::Result<String> {
+            Ok(format!("gps {command:?}"))
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
@@ -397,6 +409,8 @@ mod tests {
         assert!(session("help\n", &fake).contains("sdcard"));
         assert!(session("fm on 98.9\n", &fake).contains("radio On(Some(9890))"));
         assert!(session("fm sideways\n", &fake).contains("usage: fm"));
+        assert!(session("gps on\n", &fake).contains("gps On"));
+        assert!(session("gps sideways\n", &fake).contains("usage: gps"));
     }
 
     #[test]

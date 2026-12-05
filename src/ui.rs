@@ -118,6 +118,8 @@ pub enum Request {
     Hardware(devices::Command),
     /// A command for the FM radio.
     Radio(crate::fm::Command),
+    /// A command for the GPS receiver.
+    Gps(crate::gps::Command),
     /// Records a few seconds from the microphone, then plays them back.
     Echo { headset_microphone: bool, output: Output, volume: u8 },
 }
@@ -154,6 +156,7 @@ enum Page {
     Level,
     Devices,
     Radio,
+    Gps,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -210,6 +213,8 @@ enum Press {
     /// The next station up or down.
     RadioSeek(bool),
     RadioOutput,
+    OpenGps,
+    GpsPower,
 }
 
 struct Button {
@@ -279,6 +284,8 @@ pub struct Ui {
     volume: u8,
     /// The radio's state, as last reported.
     radio: crate::fm::Status,
+    /// The GPS receiver's latest report.
+    gps: crate::gps::Status,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -317,6 +324,7 @@ impl Default for Ui {
             torch: Torch::Off,
             volume: START_VOLUME,
             radio: crate::fm::Status::default(),
+            gps: crate::gps::Status::default(),
         }
     }
 }
@@ -352,6 +360,15 @@ impl Ui {
 
     pub fn set_radio(&mut self, status: crate::fm::Status) {
         self.radio = status;
+    }
+
+    /// While the GPS page watches the receiver look for a fix, as a map would.
+    pub fn keeps_screen_on(&self) -> bool {
+        self.page == Page::Gps && self.gps.on
+    }
+
+    pub fn set_gps(&mut self, status: crate::gps::Status) {
+        self.gps = status;
     }
 
     pub fn volume(&self) -> u8 {
@@ -464,7 +481,10 @@ impl Ui {
     /// Back to the home page, without anything typed. Used when the screen turns off,
     /// so that a passphrase does not stay on the panel.
     pub fn reset(&mut self) {
-        self.page = Page::Home;
+        // These pages hold nothing typed, and their hardware keeps running.
+        if !matches!(self.page, Page::Gps | Page::Radio) {
+            self.page = Page::Home;
+        }
         self.pressed = None;
         self.finger_down = false;
         self.message.clear();
@@ -578,6 +598,15 @@ impl Ui {
                 self.page = Page::Level;
                 self.reading = None;
                 return Some(Request::Level(true));
+            }
+            Press::OpenGps => {
+                self.page = Page::Gps;
+                return Some(Request::Gps(crate::gps::Command::Status));
+            }
+            Press::GpsPower => {
+                let command = if self.gps.on { crate::gps::Command::Off } else { crate::gps::Command::On };
+                self.message = "...".to_string();
+                return Some(Request::Gps(command));
             }
             Press::OpenRadio => {
                 self.page = Page::Radio;
@@ -776,6 +805,7 @@ impl Ui {
                 ("LEVEL", Press::OpenLevel),
                 ("DEVICES", Press::OpenDevices),
                 ("RADIO", Press::OpenRadio),
+                ("GPS", Press::OpenGps),
                 ("POWER", Press::OpenPower),
             ]
             .into_iter()
@@ -785,6 +815,13 @@ impl Ui {
                 Button::new(split(row, 3, index as u32 % 3), label, press)
             })
             .collect(),
+            Page::Gps => {
+                let mut power = Button::new(split(BOTTOM_ROW, 2, 0), if self.gps.on { "OFF" } else { "ON" }, Press::GpsPower);
+                if self.gps.on {
+                    power.color = DANGER;
+                }
+                vec![power, Button::new(split(BOTTOM_ROW, 2, 1), "BACK", Press::Home)]
+            }
             Page::Radio => {
                 let on = self.radio.frequency.is_some();
                 let mut power = Button::new(split(BOTTOM_ROW, 3, 0), if on { "OFF" } else { "ON" }, Press::RadioPower);
@@ -1036,6 +1073,7 @@ impl Ui {
             Page::Level => self.render_level(canvas),
             Page::Devices => self.render_devices(canvas),
             Page::Radio => self.render_radio(canvas),
+            Page::Gps => self.render_gps(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -1176,6 +1214,48 @@ impl Ui {
         }
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 100, TEXT_SMALL, "Degrees. The bubble goes to the", MUTED);
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 124, TEXT_SMALL, "raised side.", MUTED);
+    }
+
+    fn render_gps(&self, canvas: &mut Canvas) {
+        title(canvas, "GPS");
+        let gps = &self.gps;
+        if !gps.on {
+            canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Off.", FOREGROUND);
+            canvas.draw_text(MARGIN, 260, TEXT_SMALL, "Outdoors, with open sky, the first fix", MUTED);
+            canvas.draw_text(MARGIN, 286, TEXT_SMALL, "takes a minute or more. It keeps", MUTED);
+            canvas.draw_text(MARGIN, 312, TEXT_SMALL, "running with the screen off.", MUTED);
+            return;
+        }
+        let mut y = 130;
+        let mut line = |label: &str, value: String, canvas: &mut Canvas| {
+            canvas.draw_text(MARGIN, y, TEXT_MEDIUM, label, MUTED);
+            canvas.draw_text(MARGIN + 200, y, TEXT_MEDIUM, &value, FOREGROUND);
+            y += 50;
+        };
+        let time = gps.time.as_deref().map_or_else(|| "-".to_string(), |t| format!("{}:{}:{} UTC", &t[..2], &t[2..4], &t[4..6]));
+        line("TIME", time, canvas);
+        match gps.fix {
+            Some(fix) => {
+                line("FIX", format!("{} satellites", fix.used), canvas);
+                line("LAT", format!("{:.6}", fix.latitude), canvas);
+                line("LON", format!("{:.6}", fix.longitude), canvas);
+                line("HEIGHT", format!("{:.0} m", fix.altitude), canvas);
+                line("SPEED", gps.speed_kmh.map_or_else(|| "-".to_string(), |speed| format!("{speed:.1} km/h")), canvas);
+            }
+            None => line("FIX", "searching".to_string(), canvas),
+        }
+        line("ACCURACY", gps.accuracy.map_or_else(|| "-".to_string(), |metres| format!("{metres:.0} m")), canvas);
+        line("IN VIEW", gps.satellites().to_string(), canvas);
+        for (system, count) in &gps.in_view {
+            let name = match system.as_str() {
+                "GP" => "GPS",
+                "GL" => "GLONASS",
+                "BD" | "GB" => "BEIDOU",
+                "GA" => "GALILEO",
+                other => other,
+            };
+            line(&format!("  {name}"), count.to_string(), canvas);
+        }
     }
 
     fn render_radio(&self, canvas: &mut Canvas) {
@@ -1369,6 +1449,20 @@ mod tests {
     }
 
     #[test]
+    fn the_gps_page_turns_it_on_and_off() {
+        use crate::gps::{Command, Status};
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenGps), Some(Request::Gps(Command::Status))));
+        assert!(matches!(tap_button(&mut ui, Press::GpsPower), Some(Request::Gps(Command::On))));
+        assert!(!ui.keeps_screen_on());
+        ui.set_gps(Status { on: true, ..Status::default() });
+        assert!(ui.keeps_screen_on());
+        ui.reset();
+        assert_eq!(ui.page, Page::Gps);
+        assert!(matches!(tap_button(&mut ui, Press::GpsPower), Some(Request::Gps(Command::Off))));
+    }
+
+    #[test]
     fn the_radio_page_follows_the_radio() {
         use crate::fm::{Command, Status};
         let mut ui = Ui::default();
@@ -1441,7 +1535,15 @@ mod tests {
         ui.last_key = Some("VOLUME UP");
         let status = Status { log: (0..100).map(|n| format!("line {n}")).collect(), ..Status::default() };
         ui.radio = crate::fm::Status { frequency: Some(10170), rssi: Some(-71), output: Some(Output::Headset) };
-        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices"), (Page::Radio, "radio")] {
+        ui.gps = crate::gps::Status {
+            on: true,
+            time: Some("031500".to_string()),
+            fix: Some(crate::gps::Fix { latitude: 25.041667, longitude: 121.52, altitude: 45.0, used: 7 }),
+            in_view: [("GP".to_string(), 11), ("GL".to_string(), 6)].into_iter().collect(),
+            speed_kmh: Some(3.4),
+            accuracy: Some(8.0),
+        };
+        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps")] {
             ui.page = page;
             ui.render(&mut canvas, &status);
             let bytes = (format.bits_per_pixel / 8) as usize;
@@ -1696,6 +1798,7 @@ mod tests {
             Page::Level,
             Page::Devices,
             Page::Radio,
+            Page::Gps,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -1725,7 +1828,7 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices, Page::Radio] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices, Page::Radio, Page::Gps] {
             ui.page = page;
             for console_keys in [true, false] {
                 ui.console_keys = console_keys;

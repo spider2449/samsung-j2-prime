@@ -889,6 +889,37 @@ signal read -109 to -114 dBm, with one -70 to -87 dBm, and stations were heard.
   the I2S volume, 3 dB a step like other sounds. The radio plays on with the
   screen off.
 
+## GPS
+
+The GPS page and the `gps` console commands (`src/gps.rs`) run MediaTek's stock
+daemon, which drives the receiver in the combo chip. **No fix yet**: the receiver
+runs and reports once a second, but saw no satellite in 12 minutes outdoors.
+
+- `/system/xbin/mnld mnld factory` runs the closed position engine (`libmnl.so`)
+  without the Android framework's HAL. It powers the receiver through
+  `/dev/stpgps` and writes NMEA to `/dev/mtkgps`; SIGTERM powers it off.
+- It needs two properties, in the init's property area: the chip id
+  `persist.mtk.wcn.combo.chipid=0x0321`, without which it picks no settings, and
+  `service.nvram_init=Ready`, without which it waits 10 s and then runs without the
+  receiver's calibration (26 MHz TCXO, LNA mode 0) from `nvdata`, mounted read-only
+  as `/data/nvram`.
+- `/dev/mtkgps` must only be read without blocking. A blocking read that waits when
+  data arrives loops in the kernel (`mt3326_gps_read` keeps calling
+  `wait_event_interruptible` while it returns 0), taking a whole CPU, and SIGKILL
+  does not end it; only a restart does.
+- The receiver's clock is shared with the modem (co-VCTCXO, whose frequency the
+  modem corrects). The modem does not run under this init yet, which may be why no
+  satellite is heard.
+
+## Modem (not working yet)
+
+The bootloader loads the modem image (`LK load MD success`), and the stock
+`ccci_mdinit` and `ccci_fsd` start it with the same kernel steps and runtime data
+as Android logged. Android's modem then asked `ccci_fsd` for its NVRAM files within
+40 ms; here it sent two requests that went unanswered and asserted after 66 s
+(`cldmacore_ccci.c` line 443). They need `nvdata` mounted read-write and the
+properties `ro.crypto.state=unencrypted` and `vold.decrypt=trigger_restart_framework`.
+
 ## Hardware not yet used
 
 Found on 2026-11-29 from the running init, read-only (`/sys`, `/proc`, the device
@@ -907,7 +938,7 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | Shown on the devices page. No light sensor was found |
 | Vibrator | `timed_output/vibrator` (`sec_vib`) | Works (see Devices page) |
 | Keys | `mtk-kpd`, `gpio_keys` | Volume and home work (see Devices page) |
-| GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | |
+| GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | Runs, no fix yet (see GPS) |
 | FM radio | `fm` driver | Works, with the headset cable as its antenna (see FM radio) |
 | microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Mounted on /mnt/sdcard when inserted (see Devices page) |
 | Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd`, `rild` | No SIM here |

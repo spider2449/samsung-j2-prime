@@ -180,8 +180,13 @@ fn start_chip() -> io::Result<()> {
 
 fn mount_efs() -> io::Result<()> {
     fs::create_dir_all(EFS_DIR)?;
-    let source = cstring(EFS_DEVICE)?;
-    let target = cstring(EFS_DIR)?;
+    mount_read_only(EFS_DEVICE, EFS_DIR)
+}
+
+/// Mounts an ext4 partition read-only, without replaying its journal.
+pub(crate) fn mount_read_only(device: &str, dir: &str) -> io::Result<()> {
+    let source = cstring(device)?;
+    let target = cstring(dir)?;
     let fstype = cstring("ext4")?;
     let options = cstring("noload")?;
     // SAFETY: all pointers are valid NUL-terminated strings for the call duration.
@@ -189,7 +194,7 @@ fn mount_efs() -> io::Result<()> {
     if rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!("mount {EFS_DIR}: {}", io::Error::last_os_error())))
+        Err(io::Error::other(format!("mount {dir}: {}", io::Error::last_os_error())))
     }
 }
 
