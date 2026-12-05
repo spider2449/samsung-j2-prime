@@ -263,6 +263,24 @@ fn split(area: Rect, parts: u32, index: u32) -> Rect {
     Rect { x: area.x + each * index + BUTTON_GAP / 2, y: area.y, width: each - BUTTON_GAP, height: area.height }
 }
 
+/// What opens a page from the home page, for pages that have it.
+fn opener(page: Page) -> Option<Press> {
+    Some(match page {
+        Page::Networks => Press::OpenNetworks,
+        Page::Bluetooth => Press::OpenBluetooth,
+        Page::Camera => Press::OpenCamera,
+        Page::Console => Press::OpenConsole,
+        Page::Level => Press::OpenLevel,
+        Page::Devices => Press::OpenDevices,
+        Page::Radio => Press::OpenRadio,
+        Page::Gps => Press::OpenGps,
+        Page::Gpu => Press::OpenGpu,
+        Page::Power => Press::OpenPower,
+        Page::Touch => Press::OpenTouch,
+        Page::Home | Page::ConfirmRestart | Page::ConfirmPowerOff | Page::ConfirmForget | Page::Keyboard => return None,
+    })
+}
+
 /// Cuts text to what fits in `width` pixels at `scale`.
 fn fit(text: &str, width: u32, scale: u32) -> String {
     text.chars().take((width / (CHAR_WIDTH * scale)) as usize).collect()
@@ -314,6 +332,8 @@ pub struct Ui {
     supply: crate::supply::Mode,
     /// Whether a touch wakes the screen, as last set.
     touch_wake: bool,
+    /// What opens the page used before this one, for the RECENT touch key.
+    previous: Option<Press>,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -357,6 +377,7 @@ impl Default for Ui {
             gpu_image: None,
             supply: crate::supply::Mode::default(),
             touch_wake: true,
+            previous: None,
         }
     }
 }
@@ -439,6 +460,17 @@ impl Ui {
                 // Nothing pressed on the page that is left.
                 self.pressed = None;
                 self.act(Press::Home)
+            }
+            KeyAction::Back => {
+                let press = self.back_press()?;
+                self.pressed = None;
+                self.act(press)
+            }
+            // Back and forth between the last two pages, as on Android.
+            KeyAction::Recent => {
+                let press = self.previous.filter(|&press| opener(self.page) != Some(press))?;
+                self.pressed = None;
+                self.act(press)
             }
             _ => None,
         }
@@ -527,7 +559,9 @@ impl Ui {
     pub fn reset(&mut self) {
         // These pages hold nothing typed, and their hardware keeps running.
         if !matches!(self.page, Page::Gps | Page::Radio) {
+            let page = self.page;
             self.page = Page::Home;
+            self.left(page);
         }
         self.pressed = None;
         self.finger_down = false;
@@ -606,6 +640,7 @@ impl Ui {
         // later, which is how a result from another page reaches the screen.
         let page = self.page;
         let request = self.apply(press);
+        self.left(page);
         // Live video only runs while its page shows.
         if page == Page::Camera && self.page != Page::Camera && self.live.take().is_some() {
             self.message.clear();
@@ -626,6 +661,27 @@ impl Ui {
             self.message.clear();
         }
         request
+    }
+
+    /// Remembers a page that was left for RECENT, unless only for one of its own,
+    /// such as a confirmation, which BACK leaves.
+    fn left(&mut self, page: Page) {
+        if self.page != page && (self.page == Page::Home || opener(self.page).is_some()) {
+            if let Some(press) = opener(page) {
+                self.previous = Some(press);
+            }
+        }
+    }
+
+    /// What the BACK touch key does: what the page's own BACK or CANCEL did.
+    fn back_press(&self) -> Option<Press> {
+        Some(match self.page {
+            Page::Home => return None,
+            Page::ConfirmRestart | Page::ConfirmPowerOff => Press::OpenPower,
+            Page::ConfirmForget => Press::OpenNetworksList,
+            Page::Keyboard => Press::CancelKeyboard,
+            _ => Press::Home,
+        })
     }
 
     fn apply(&mut self, press: Press) -> Option<Request> {
@@ -882,21 +938,18 @@ impl Ui {
             .collect(),
             Page::Gpu => {
                 let deeper = if self.gpu_view + 1 == crate::gpu::VIEWS.len() { "START" } else { "DEEPER" };
-                vec![
-                    Button::new(split(BOTTOM_ROW, 2, 0), deeper, Press::GpuNext),
-                    Button::new(split(BOTTOM_ROW, 2, 1), "BACK", Press::Home),
-                ]
+                vec![Button::new(BOTTOM_ROW, deeper, Press::GpuNext)]
             }
             Page::Gps => {
-                let mut power = Button::new(split(BOTTOM_ROW, 2, 0), if self.gps.on { "OFF" } else { "ON" }, Press::GpsPower);
+                let mut power = Button::new(BOTTOM_ROW, if self.gps.on { "OFF" } else { "ON" }, Press::GpsPower);
                 if self.gps.on {
                     power.color = DANGER;
                 }
-                vec![power, Button::new(split(BOTTOM_ROW, 2, 1), "BACK", Press::Home)]
+                vec![power]
             }
             Page::Radio => {
                 let on = self.radio.frequency.is_some();
-                let mut power = Button::new(split(BOTTOM_ROW, 3, 0), if on { "OFF" } else { "ON" }, Press::RadioPower);
+                let mut power = Button::new(split(BOTTOM_ROW, 2, 0), if on { "OFF" } else { "ON" }, Press::RadioPower);
                 if on {
                     power.color = DANGER;
                 }
@@ -911,10 +964,9 @@ impl Ui {
                         Button::new(split(HOME_UPPER_ROW, 4, 1), "<", Press::RadioStep(false)),
                         Button::new(split(HOME_UPPER_ROW, 4, 2), ">", Press::RadioStep(true)),
                         Button::new(split(HOME_UPPER_ROW, 4, 3), ">>", Press::RadioSeek(true)),
-                        Button::new(split(BOTTOM_ROW, 3, 1), output, Press::RadioOutput),
+                        Button::new(split(BOTTOM_ROW, 2, 1), output, Press::RadioOutput),
                     ]);
                 }
-                buttons.push(Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home));
                 buttons
             }
             Page::Devices => {
@@ -931,41 +983,34 @@ impl Ui {
                     Button::new(split(HOME_UPPER_ROW, 3, 0), "VIBRATE", Press::Vibrate),
                     torch,
                     Button::new(split(HOME_UPPER_ROW, 3, 2), "CHIME", Press::Chime),
-                    Button::new(split(BOTTOM_ROW, 3, 0), "EARPIECE", Press::Earpiece),
-                    Button::new(split(BOTTOM_ROW, 3, 1), "RECORD", Press::Echo),
-                    Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home),
+                    Button::new(split(BOTTOM_ROW, 2, 0), "EARPIECE", Press::Earpiece),
+                    Button::new(split(BOTTOM_ROW, 2, 1), "RECORD", Press::Echo),
                 ]
             }
             Page::Level => {
                 let zero = if self.zero.is_some() { "CLEAR" } else { "ZERO" };
-                vec![
-                    Button::new(split(BOTTOM_ROW, 2, 0), zero, Press::ZeroLevel),
-                    Button::new(split(BOTTOM_ROW, 2, 1), "BACK", Press::Home),
-                ]
+                vec![Button::new(BOTTOM_ROW, zero, Press::ZeroLevel)]
             }
             Page::Console => self.console_buttons(),
             Page::Camera => {
-                let mut live = Button::new(split(BOTTOM_ROW, 4, 2), "LIVE", Press::ToggleLive);
+                let mut live = Button::new(split(BOTTOM_ROW, 3, 2), "LIVE", Press::ToggleLive);
                 if self.live.is_some() {
                     live.label = "STOP".to_string();
                     live.color = DANGER;
                 }
                 vec![
-                    Button::new(split(BOTTOM_ROW, 4, 0), "REAR", Press::Photo("rear")),
-                    Button::new(split(BOTTOM_ROW, 4, 1), "FRONT", Press::Photo("front")),
+                    Button::new(split(BOTTOM_ROW, 3, 0), "REAR", Press::Photo("rear")),
+                    Button::new(split(BOTTOM_ROW, 3, 1), "FRONT", Press::Photo("front")),
                     live,
-                    Button::new(split(BOTTOM_ROW, 4, 3), "BACK", Press::Home),
                 ]
             }
             Page::Power => vec![
                 Button::new(FIRST_ACTION, "RESTART", Press::AskRestart),
                 Button::new(SECOND_ACTION, "POWER OFF", Press::AskPowerOff).danger(),
                 Button::new(SUPPLY_ACTION, &self.supply.label(), Press::NextSupply),
-                Button::new(BOTTOM_ROW, "BACK", Press::Home),
             ],
             Page::Touch => vec![
                 Button::new(FIRST_ACTION, if self.touch_wake { "TAP TO WAKE: ON" } else { "TAP TO WAKE: OFF" }, Press::ToggleTouchWake),
-                Button::new(BOTTOM_ROW, "BACK", Press::Home),
             ],
             Page::ConfirmRestart => vec![
                 Button::new(CONFIRM_ACTION, "YES, RESTART", Press::Restart).danger(),
@@ -998,26 +1043,21 @@ impl Ui {
                         button
                     })
                     .collect();
-                buttons.push(Button::new(split(BOTTOM_ROW, 3, 0), "SCAN", Press::Rescan));
-                buttons.push(Button::new(split(BOTTOM_ROW, 3, 1), "FORGET", Press::AskForget).danger());
-                buttons.push(Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home));
+                buttons.push(Button::new(split(BOTTOM_ROW, 2, 0), "SCAN", Press::Rescan));
+                buttons.push(Button::new(split(BOTTOM_ROW, 2, 1), "FORGET", Press::AskForget).danger());
                 buttons
             }
             Page::Keyboard => self.keyboard_buttons(),
             Page::Bluetooth => vec![
-                Button::new(split(BOTTOM_ROW, 3, 0), "ON", Press::BluetoothOn),
-                Button::new(split(BOTTOM_ROW, 3, 1), "OFF", Press::BluetoothOff),
-                Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home),
+                Button::new(split(BOTTOM_ROW, 2, 0), "ON", Press::BluetoothOn),
+                Button::new(split(BOTTOM_ROW, 2, 1), "OFF", Press::BluetoothOff),
             ],
         }
     }
 
     fn console_buttons(&self) -> Vec<Button> {
         let toggle = if self.console_keys { "HIDE" } else { "KEYS" };
-        let mut buttons = vec![
-            Button::new(split(CONSOLE_BAR, 2, 0), toggle, Press::ToggleConsoleKeys),
-            Button::new(split(CONSOLE_BAR, 2, 1), "BACK", Press::Home),
-        ];
+        let mut buttons = vec![Button::new(split(CONSOLE_BAR, 2, 1), toggle, Press::ToggleConsoleKeys)];
         if !self.console_keys {
             return buttons;
         }
@@ -1561,12 +1601,73 @@ mod tests {
         let mut ui = Ui::default();
         assert!(matches!(tap_button(&mut ui, Press::OpenDevices), Some(Request::Devices(true))));
         assert_eq!(ui.page, Page::Devices);
-        assert!(matches!(tap_button(&mut ui, Press::Home), Some(Request::Devices(false))));
+        assert!(matches!(ui.key(158), Some(Request::Devices(false))));
         // The home key leaves it the same way.
         tap_button(&mut ui, Press::OpenDevices);
         assert!(matches!(ui.key(172), Some(Request::Devices(false))));
         assert_eq!(ui.page, Page::Home);
         assert_eq!(ui.last_key, Some("HOME"));
+    }
+
+    #[test]
+    fn the_back_key_does_what_back_and_cancel_did() {
+        let mut ui = Ui::default();
+        assert!(ui.key(158).is_none());
+        assert_eq!(ui.page, Page::Home);
+        tap_button(&mut ui, Press::OpenPower);
+        tap_button(&mut ui, Press::AskPowerOff);
+        ui.key(158);
+        assert_eq!(ui.page, Page::Power);
+        ui.key(158);
+        assert_eq!(ui.page, Page::Home);
+        ui.page = Page::Keyboard;
+        ui.typed = "secret".to_string();
+        ui.key(158);
+        assert_eq!(ui.page, Page::Networks);
+        assert!(ui.typed.is_empty());
+        assert_eq!(ui.last_key, Some("BACK"));
+    }
+
+    #[test]
+    fn the_recent_key_goes_back_and_forth_between_two_pages() {
+        let mut ui = Ui::default();
+        // Nothing was used yet.
+        assert!(ui.key(254).is_none());
+        assert_eq!(ui.page, Page::Home);
+        tap_button(&mut ui, Press::OpenCamera);
+        ui.key(158);
+        // From home it opens the page left, the way its button does.
+        assert!(matches!(ui.key(254), None));
+        assert_eq!(ui.page, Page::Camera);
+        ui.key(158);
+        tap_button(&mut ui, Press::OpenLevel);
+        assert!(matches!(ui.key(254), Some(Request::Level(false))));
+        assert_eq!(ui.page, Page::Camera);
+        assert!(matches!(ui.key(254), Some(Request::Level(true))));
+        assert_eq!(ui.page, Page::Level);
+        // A confirmation is part of its page, not a page to come back to.
+        ui.key(254);
+        ui.key(158);
+        tap_button(&mut ui, Press::OpenPower);
+        tap_button(&mut ui, Press::AskRestart);
+        ui.key(158);
+        ui.key(254);
+        assert_eq!(ui.page, Page::Camera);
+        assert_eq!(ui.last_key, Some("RECENT"));
+    }
+
+    #[test]
+    fn pages_have_no_back_button() {
+        let mut ui = Ui::default();
+        for press in [
+            Press::OpenNetworks, Press::OpenBluetooth, Press::OpenCamera, Press::OpenConsole, Press::OpenLevel,
+            Press::OpenDevices, Press::OpenRadio, Press::OpenGps, Press::OpenGpu, Press::OpenPower, Press::OpenTouch,
+        ] {
+            ui.page = Page::Home;
+            ui.act(press);
+            assert_eq!(opener(ui.page), Some(press));
+            assert!(ui.buttons().iter().all(|button| button.press != Press::Home), "{:?}", ui.page);
+        }
     }
 
     #[test]
@@ -1598,8 +1699,8 @@ mod tests {
         use crate::fm::{Command, Status};
         let mut ui = Ui::default();
         assert!(matches!(tap_button(&mut ui, Press::OpenRadio), Some(Request::Radio(Command::Status))));
-        // Off: only ON and BACK.
-        assert_eq!(ui.buttons().len(), 2);
+        // Off: only ON.
+        assert_eq!(ui.buttons().len(), 1);
         assert!(matches!(tap_button(&mut ui, Press::RadioPower), Some(Request::Radio(Command::On(None)))));
         assert!(ui.key(115).is_none());
         ui.set_radio(Status { frequency: Some(9890), rssi: Some(-70), output: Some(Output::Speaker) });
@@ -2049,7 +2150,7 @@ mod tests {
 
         // Leaving the page stops it.
         tap_button(&mut ui, Press::ToggleLive);
-        assert!(matches!(tap_button(&mut ui, Press::Home), Some(Request::StopLive)));
+        assert!(matches!(ui.key(158), Some(Request::StopLive)));
         assert_eq!((ui.page, ui.live), (Page::Home, None));
 
         // Stopping on its own leaves the last frame and says why.
@@ -2059,7 +2160,7 @@ mod tests {
         ui.live_ended("Live video ended after 3 min".to_string());
         assert_eq!(ui.live, None);
         assert!(ui.photo.is_some());
-        assert!(tap_button(&mut ui, Press::Home).is_none());
+        assert!(ui.key(158).is_none());
 
         tap_button(&mut ui, Press::OpenCamera);
         tap_button(&mut ui, Press::ToggleLive);
@@ -2076,7 +2177,7 @@ mod tests {
         assert_eq!(ui.message, "Turning on...");
         assert!(matches!(tap_button(&mut ui, Press::BluetoothOff), Some(Request::Bluetooth(false))));
         assert_eq!(ui.page, Page::Bluetooth);
-        assert!(tap_button(&mut ui, Press::Home).is_none());
+        assert!(ui.key(158).is_none());
         assert_eq!(ui.page, Page::Home);
     }
 
@@ -2230,7 +2331,7 @@ mod tests {
         assert_eq!(ui.page, Page::Level);
         ui.set_reading(Reading { x: 0.0, y: 0.0, z: 1.0 });
         assert!(ui.level().is_some());
-        assert!(matches!(tap_button(&mut ui, Press::Home), Some(Request::Level(false))));
+        assert!(matches!(ui.key(158), Some(Request::Level(false))));
         assert_eq!(ui.page, Page::Home);
         assert!(ui.reading.is_none());
     }

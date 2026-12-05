@@ -20,6 +20,10 @@ pub fn key_name(code: u16) -> Option<&'static str> {
         114 => "VOLUME DOWN",
         115 => "VOLUME UP",
         116 => "POWER",
+        // The touch keys beside home, which the touch screen reports. Samsung's
+        // kernel calls the left one KEY_RECENT.
+        158 => "BACK",
+        254 => "RECENT",
         // The headset's button, and the keys a headset with three may send.
         226 | 164 => "HEADSET BUTTON",
         163 => "HEADSET NEXT",
@@ -34,6 +38,10 @@ pub enum KeyAction {
     VolumeUp,
     VolumeDown,
     Home,
+    /// The touch key right of home: what the page's BACK or CANCEL did.
+    Back,
+    /// The touch key left of home: the page used before this one.
+    Recent,
     /// Shown only.
     Other,
 }
@@ -43,6 +51,8 @@ pub fn key_action(code: u16) -> KeyAction {
         115 => KeyAction::VolumeUp,
         114 => KeyAction::VolumeDown,
         102 | 172 => KeyAction::Home,
+        158 => KeyAction::Back,
+        254 => KeyAction::Recent,
         _ => KeyAction::Other,
     }
 }
@@ -359,6 +369,8 @@ mod tests {
         assert_eq!(key_name(30), None);
         assert_eq!(key_action(114), KeyAction::VolumeDown);
         assert_eq!(key_action(102), KeyAction::Home);
+        assert_eq!(key_action(158), KeyAction::Back);
+        assert_eq!(key_action(254), KeyAction::Recent);
         assert_eq!(key_action(226), KeyAction::Other);
     }
 

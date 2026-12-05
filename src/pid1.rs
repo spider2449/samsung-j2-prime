@@ -1506,7 +1506,11 @@ fn run_status_screen() -> io::Result<()> {
                             work.route(&mut panel, request);
                         }
                     }
-                    // Keys work with the screen off too, but only home wakes it.
+                    // Keys work with the screen off too, but only home wakes it. The
+                    // touch keys are brushed by accident, so they do nothing in the dark.
+                    PanelInput::Key(code)
+                        if !SCREEN_ON.load(Ordering::Acquire)
+                            && matches!(crate::devices::key_action(code), crate::devices::KeyAction::Back | crate::devices::KeyAction::Recent) => {}
                     PanelInput::Key(code) => {
                         let home = crate::devices::key_action(code) == crate::devices::KeyAction::Home;
                         if SCREEN_ON.load(Ordering::Acquire) || home {
@@ -2044,6 +2048,11 @@ fn run_touch() -> io::Result<()> {
             return Err(io::Error::other(format!("read {length} bytes, not whole events")));
         }
         for raw in buffer[..length].as_chunks::<EVENT_LEN>().0 {
+            // The touch keys beside home come from the touch screen too.
+            if let Some((code, true)) = input::key_event(raw) {
+                other_key(code);
+                continue;
+            }
             // Each report is passed on, so that a tap shorter than a read is not lost.
             if let Some(fingers) = touch.event(raw) {
                 let first = fingers.first().copied();

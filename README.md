@@ -237,8 +237,8 @@ screenshots showed it updating each second-and-a-half (uptime 21 s, then 33 s), 
 its reverse header bar and its F1 to F6 key bar.
 
 Dragging the text with a finger scrolls back through the last 3000 lines, a tag at
-the top right says how far, and typing returns to the end. HIDE and BACK sit beside
-the title. The keyboard is six rows of 48 px keys: CTRL (for the next key, so CTRL
+the top right says how far, and typing returns to the end. HIDE sits beside the
+title. The keyboard is six rows of 48 px keys: CTRL (for the next key, so CTRL
 then `c` is Ctrl-C), ESC, TAB and the four arrows; the digits; three rows of letters
 with SHIFT and DEL; and 123, `/`, `-`, SPACE, `.` and ENTER. The up arrow brings back
 earlier commands from the shell's history, in place of the old LAST key. HIDE shows
@@ -302,6 +302,17 @@ WAKE) or the console's `touch wake off` turned that off. Then the dark screen
 ignores touches, and only the power key and HOME turn it on; touch works as usual
 once it is on. The choice is kept in `/data/j2/touch-wake` and read once /data is
 mounted.
+
+### Touch keys
+
+The two touch keys beside HOME come from `sec_touchscreen` as key events, which a
+capture on the phone showed: the left one is 254 (Samsung's KEY_RECENT), the right
+one 158 (KEY_BACK). The panel uses them as on Android, so its pages have no BACK
+button. BACK does what that button or CANCEL did: home from a page, the power page
+from a confirmation, the network list from the keyboard, which clears what was
+typed. RECENT opens the page used before, so it goes back and forth between two;
+confirmations do not count as pages, and from home it reopens the page left. Both
+do nothing while the screen is dark. Tested from flash by the user.
 
 ## Power key
 
