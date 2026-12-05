@@ -47,6 +47,8 @@ const CONFIRM_ACTION: Rect = Rect { x: 60, y: 520, width: WIDTH - 120, height: 9
 /// The power page's supply button, under RESTART and POWER OFF, and its note.
 const SUPPLY_ACTION: Rect = Rect { x: 60, y: 560, width: WIDTH - 120, height: 96 };
 const SUPPLY_NOTE_Y: u32 = 690;
+/// The touch page's note, under its one button.
+const TOUCH_NOTE_Y: u32 = SECOND_ACTION.y;
 const MESSAGE_Y: u32 = 90;
 const NETWORK_ROWS: usize = 8;
 const NETWORK_ROW_TOP: u32 = 124;
@@ -130,6 +132,8 @@ pub enum Request {
     Echo { headset_microphone: bool, output: Output, volume: u8 },
     /// Sets how the phone takes its power, and keeps that choice.
     Supply(crate::supply::Mode),
+    /// Lets a touch wake the screen or not, and keeps that choice.
+    TouchWake(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -166,6 +170,7 @@ enum Page {
     Radio,
     Gps,
     Gpu,
+    Touch,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -229,6 +234,8 @@ enum Press {
     GpuNext,
     /// Steps to the next power supply mode.
     NextSupply,
+    OpenTouch,
+    ToggleTouchWake,
 }
 
 struct Button {
@@ -305,6 +312,8 @@ pub struct Ui {
     gpu_image: Option<photo::Rgb>,
     /// How the phone takes its power, as last set.
     supply: crate::supply::Mode,
+    /// Whether a touch wakes the screen, as last set.
+    touch_wake: bool,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -347,6 +356,7 @@ impl Default for Ui {
             gpu_view: 0,
             gpu_image: None,
             supply: crate::supply::Mode::default(),
+            touch_wake: true,
         }
     }
 }
@@ -395,6 +405,10 @@ impl Ui {
 
     pub fn set_supply(&mut self, mode: crate::supply::Mode) {
         self.supply = mode;
+    }
+
+    pub fn set_touch_wake(&mut self, on: bool) {
+        self.touch_wake = on;
     }
 
     pub fn set_gps(&mut self, status: crate::gps::Status) {
@@ -744,6 +758,8 @@ impl Ui {
                 self.message = "Setting the supply...".to_string();
                 return Some(Request::Supply(next));
             }
+            Press::OpenTouch => self.page = Page::Touch,
+            Press::ToggleTouchWake => return Some(Request::TouchWake(!self.touch_wake)),
             Press::AskRestart => self.page = Page::ConfirmRestart,
             Press::AskPowerOff => self.page = Page::ConfirmPowerOff,
             Press::Restart => {
@@ -855,6 +871,7 @@ impl Ui {
                 ("GPS", Press::OpenGps),
                 ("GPU", Press::OpenGpu),
                 ("POWER", Press::OpenPower),
+                ("TOUCH", Press::OpenTouch),
             ]
             .into_iter()
             .enumerate()
@@ -944,6 +961,10 @@ impl Ui {
                 Button::new(FIRST_ACTION, "RESTART", Press::AskRestart),
                 Button::new(SECOND_ACTION, "POWER OFF", Press::AskPowerOff).danger(),
                 Button::new(SUPPLY_ACTION, &self.supply.label(), Press::NextSupply),
+                Button::new(BOTTOM_ROW, "BACK", Press::Home),
+            ],
+            Page::Touch => vec![
+                Button::new(FIRST_ACTION, if self.touch_wake { "TAP TO WAKE: ON" } else { "TAP TO WAKE: OFF" }, Press::ToggleTouchWake),
                 Button::new(BOTTOM_ROW, "BACK", Press::Home),
             ],
             Page::ConfirmRestart => vec![
@@ -1121,6 +1142,17 @@ impl Ui {
                 };
                 for (index, line) in note.iter().enumerate() {
                     canvas.draw_text(MARGIN, SUPPLY_NOTE_Y + index as u32 * 40, TEXT_MEDIUM, line, FOREGROUND);
+                }
+            }
+            Page::Touch => {
+                title(canvas, "TOUCH");
+                let note: &[&str] = if self.touch_wake {
+                    &["A touch turns the", "screen on."]
+                } else {
+                    &["Only the power key", "and HOME turn the", "screen on."]
+                };
+                for (index, line) in note.iter().enumerate() {
+                    canvas.draw_text(MARGIN, TOUCH_NOTE_Y + index as u32 * 40, TEXT_MEDIUM, line, FOREGROUND);
                 }
             }
             Page::ConfirmRestart => {
@@ -1709,6 +1741,18 @@ mod tests {
         ui.set_supply(mode);
         assert!(ui.buttons().iter().any(|button| button.label == "LIMIT 4.10 V"));
         assert!(matches!(tap_button(&mut ui, Press::NextSupply), Some(Request::Supply(Mode::Direct))));
+    }
+
+    #[test]
+    fn the_touch_page_toggles_waking_by_touch() {
+        let mut ui = Ui::default();
+        assert!(tap_button(&mut ui, Press::OpenTouch).is_none());
+        assert!(matches!(tap_button(&mut ui, Press::ToggleTouchWake), Some(Request::TouchWake(false))));
+        // The button shows the choice only once the init has kept it.
+        assert!(ui.buttons().iter().any(|button| button.label == "TAP TO WAKE: ON"));
+        ui.set_touch_wake(false);
+        assert!(ui.buttons().iter().any(|button| button.label == "TAP TO WAKE: OFF"));
+        assert!(matches!(tap_button(&mut ui, Press::ToggleTouchWake), Some(Request::TouchWake(true))));
     }
 
     #[test]

@@ -29,6 +29,8 @@ const HELP: &str = "commands:
   recv NEW_FILE PORT    save one TCP connection's data, unauthenticated;
                         check it with sha1sum afterwards
   screen on|off         turn the backlight on or off, as the power key does
+  touch wake [on|off]   whether a touch turns the screen on, kept for later
+                        starts; the power key and HOME always do
   camera rear|front NEW_FILE
                         take a photo and save it as a JPEG
   camera probe rear|front [PIN]
@@ -116,6 +118,9 @@ pub trait Platform {
     /// Sets how the phone takes its power and keeps that, or with `None`
     /// describes it.
     fn power_supply(&self, mode: Option<crate::supply::Mode>) -> io::Result<String>;
+    /// Lets a touch wake the screen or not and keeps that choice, or with `None`
+    /// describes it.
+    fn touch_wake(&self, on: Option<bool>) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -197,6 +202,9 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
         ("bluetooth", "") => report(out, platform.bluetooth(None)),
         ("bluetooth", "on") => report(out, platform.bluetooth(Some(true))),
         ("bluetooth", "off") => report(out, platform.bluetooth(Some(false))),
+        ("touch", "wake") => report(out, platform.touch_wake(None)),
+        ("touch", "wake on") => report(out, platform.touch_wake(Some(true))),
+        ("touch", "wake off") => report(out, platform.touch_wake(Some(false))),
         ("alpine", "") => writeln!(out, "usage: alpine LINE"),
         ("alpine", rest) => match platform.run_alpine(rest) {
             Ok(bytes) => {
@@ -436,6 +444,10 @@ mod tests {
             Ok(format!("supply {mode:?}"))
         }
 
+        fn touch_wake(&self, on: Option<bool>) -> io::Result<String> {
+            Ok(format!("touch wake {on:?}"))
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
@@ -569,6 +581,15 @@ mod tests {
         let text = session("sh ls -l /system | head\nsh\n", &Fake::default());
         assert!(text.contains("ran ls -l /system | head\n"));
         assert!(text.contains("usage: sh LINE"));
+    }
+
+    #[test]
+    fn touch_wake_takes_on_or_off() {
+        let fake = Fake::default();
+        assert!(session("touch wake\n", &fake).contains("touch wake None"));
+        assert!(session("touch wake on\n", &fake).contains("touch wake Some(true)"));
+        assert!(session("touch wake off\n", &fake).contains("touch wake Some(false)"));
+        assert!(session("touch wake maybe\n", &fake).contains("unknown command"));
     }
 
     #[test]

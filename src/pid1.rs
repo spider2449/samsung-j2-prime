@@ -259,6 +259,8 @@ const BLUETOOTH_DEVICE: &str = "/dev/stpbt";
 // Holds `on` while the scan is wanted. Off unless chosen, because Bluetooth shares
 // the radio with Wi-Fi.
 const BLUETOOTH_SETTING: &str = "/data/j2/bluetooth";
+/// `off` when a touch must not wake the screen; anything else, or none, lets it.
+const TOUCH_WAKE_SETTING: &str = "/data/j2/touch-wake";
 const BLUETOOTH_REPLY_WAIT: Duration = Duration::from_secs(2);
 const BLUETOOTH_RETRY: Duration = Duration::from_secs(30);
 const BLUETOOTH_IDLE_CHECK: Duration = Duration::from_secs(2);
@@ -284,6 +286,37 @@ static BLUETOOTH: Mutex<BluetoothState> =
 
 fn bluetooth_state() -> MutexGuard<'static, BluetoothState> {
     BLUETOOTH.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a touch on the dark screen turns it on. The power key and HOME always do.
+static TOUCH_WAKE: AtomicBool = AtomicBool::new(true);
+
+/// Reads the kept choice, once /data is mounted.
+fn load_touch_wake() {
+    let on = fs::read_to_string(TOUCH_WAKE_SETTING).map_or(true, |text| text.trim() != "off");
+    TOUCH_WAKE.store(on, Ordering::Release);
+    send_to_panel(PanelInput::TouchWake(on));
+    if !on {
+        log("touch: does not wake the screen");
+    }
+}
+
+/// Lets a touch wake the screen or not and keeps that choice, or with `None`
+/// describes it.
+fn set_touch_wake(on: Option<bool>) -> io::Result<String> {
+    let describe = |on: bool| format!("touch wake: {}", if on { "on" } else { "off, only the power key and HOME wake the screen" });
+    let Some(on) = on else {
+        return Ok(describe(TOUCH_WAKE.load(Ordering::Acquire)));
+    };
+    if !crate::network::DATA_READY.load(Ordering::Acquire) {
+        return Err(io::Error::other("/data is not mounted, so the choice could not be kept"));
+    }
+    fs::create_dir_all(SETTINGS_DIR)?;
+    fs::write(TOUCH_WAKE_SETTING, if on { "on\n" } else { "off\n" })?;
+    TOUCH_WAKE.store(on, Ordering::Release);
+    send_to_panel(PanelInput::TouchWake(on));
+    log(&describe(on));
+    Ok(describe(on))
 }
 
 /// How the phone takes its power. Battery until the setting is read from /data.
@@ -827,6 +860,8 @@ enum PanelInput {
     GpuImage(crate::photo::Rgb),
     /// How the phone takes its power, once read or set.
     Supply(crate::supply::Mode),
+    /// Whether a touch wakes the screen, once read or set.
+    TouchWake(bool),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1454,6 +1489,8 @@ fn run_status_screen() -> io::Result<()> {
             let inputs: Vec<PanelInput> = PANEL_INPUT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain(..).collect();
             for input in inputs {
                 match input {
+                    // With waking by touch off, the dark screen ignores touches.
+                    PanelInput::Touch(_) if !SCREEN_ON.load(Ordering::Acquire) && !TOUCH_WAKE.load(Ordering::Acquire) => {}
                     PanelInput::Touch(position) => {
                         last_use = Instant::now();
                         if !SCREEN_ON.load(Ordering::Acquire) {
@@ -1487,6 +1524,7 @@ fn run_status_screen() -> io::Result<()> {
                     PanelInput::Radio(status) => panel.set_radio(status),
                     PanelInput::Gps(status) => panel.set_gps(status),
                     PanelInput::Supply(mode) => panel.set_supply(mode),
+                    PanelInput::TouchWake(on) => panel.set_touch_wake(on),
                     PanelInput::GpuImage(image) => {
                         last_use = Instant::now();
                         panel.set_gpu_image(image);
@@ -1679,6 +1717,11 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                         }
                     }
                     Err(err) => say(format!("Recording failed: {err}")),
+                }
+            }
+            Request::TouchWake(on) => {
+                if let Err(err) = set_touch_wake(Some(on)) {
+                    say(format!("Touch: {err}"));
                 }
             }
             Request::Supply(mode) => match set_supply(Some(mode)) {
@@ -2131,6 +2174,7 @@ fn storage_and_network() {
         Ok(true) => {
             crate::network::DATA_READY.store(true, Ordering::Release);
             log("data: mounted");
+            load_touch_wake();
             if let Err(err) = start_persistent_log() {
                 log(&format!("log: not kept across restarts: {err}"));
             }
@@ -2394,6 +2438,10 @@ impl Platform for KernelPlatform {
 
     fn power_supply(&self, mode: Option<supply::Mode>) -> io::Result<String> {
         set_supply(mode)
+    }
+
+    fn touch_wake(&self, on: Option<bool>) -> io::Result<String> {
+        set_touch_wake(on)
     }
 
     fn radio(&self, command: crate::fm::Command) -> io::Result<String> {

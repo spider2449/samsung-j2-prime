@@ -295,6 +295,14 @@ on 2026-11-29: the corners read close to `0,0` and `539,959`, the cross followed
 dragged finger without visible lag, and two fingers showed two crosses. The CPU cost
 of a long drag has not been measured.
 
+### Waking by touch
+
+A touch on the dark screen turns it on, unless the home page's TOUCH page (TAP TO
+WAKE) or the console's `touch wake off` turned that off. Then the dark screen
+ignores touches, and only the power key and HOME turn it on; touch works as usual
+once it is on. The choice is kept in `/data/j2/touch-wake` and read once /data is
+mounted.
+
 ## Power key
 
 The key is on the keypad input device `mtk-kpd`, which also reports Home and both
