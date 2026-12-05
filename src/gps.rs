@@ -214,6 +214,11 @@ mod device {
 
     fn start(report: fn(Status)) -> io::Result<Receiver> {
         prepare()?;
+        // The receiver hears no satellite unless the modem's radio corrects the
+        // clock they share.
+        if let Err(err) = crate::modem::radio(true) {
+            crate::pid1::log(&format!("gps: modem radio not on, so no fix is likely: {err}"));
+        }
         let daemon = crate::pid1::stock_command(DAEMON)
             .args(["mnld", "factory"])
             .stdout(Stdio::null())
@@ -236,6 +241,9 @@ mod device {
         let _ = crate::pid1::with_child_waited(|| receiver.daemon.wait());
         let _ = receiver.reader.join();
         set_status(None);
+        if let Err(err) = crate::modem::radio(false) {
+            crate::pid1::log(&format!("gps: modem radio not turned off: {err}"));
+        }
     }
 
     /// Reads each second's batch of sentences until told to stop.

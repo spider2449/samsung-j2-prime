@@ -11,6 +11,10 @@
 //! `ctl.stop`. The file server is one, and is really restarted; the others (the
 //! radio interface daemon, the modem logger) do not exist here, so only their
 //! `init.svc.*` state follows the request, which lets the starter carry on.
+//!
+//! The radio starts off. GPS turns it on: the receiver shares the modem's clock,
+//! which the modem corrects only while its radio listens to the cells, and
+//! without that the receiver hears no satellite. With no SIM it only listens.
 
 /// The modem's state, from `mtk.md1.status`.
 pub fn describe(status: Option<&str>) -> String {
@@ -39,6 +43,16 @@ pub fn control(name: &str, service: &str) -> Option<(String, &'static str, bool)
 
 pub const FILE_SERVER: &str = "ccci_fsd";
 
+/// Whether an AT reply is complete: `Some(true)` for OK, `Some(false)` for an error.
+pub fn reply_finished(reply: &str) -> Option<bool> {
+    reply.lines().map(str::trim).find_map(|line| match line {
+        "OK" => Some(true),
+        "ERROR" => Some(false),
+        _ if line.starts_with("+CME ERROR") || line.starts_with("+CMS ERROR") => Some(false),
+        _ => None,
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub use device::*;
 
@@ -65,6 +79,59 @@ mod device {
     const MS_NOATIME: u64 = 1024;
 
     static SERVER_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+    /// The AT port, which only one may open at a time.
+    const AT_PORT: &str = "/dev/ttyC0";
+    static AT: Mutex<()> = Mutex::new(());
+
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, count: std::ffi::c_ulong, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    /// Sends one AT command and returns the reply, once it ends in OK.
+    pub fn at(command: &str) -> io::Result<String> {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::Instant;
+        let _one = AT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut port = fs::File::options().read(true).write(true).custom_flags(0o4000).open(AT_PORT)?;
+        port.write_all(format!("{command}\r").as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut reply = String::new();
+        let mut buffer = [0u8; 512];
+        while Instant::now() < deadline {
+            let mut pending = PollFd { fd: port.as_raw_fd(), events: 1, revents: 0 };
+            // SAFETY: one valid pollfd for the call duration.
+            if unsafe { poll(&mut pending, 1, 200) } <= 0 {
+                continue;
+            }
+            match port.read(&mut buffer) {
+                Ok(count) => reply.push_str(&String::from_utf8_lossy(&buffer[..count])),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+            match reply_finished(&reply) {
+                Some(true) => return Ok(reply),
+                Some(false) => return Err(io::Error::other(format!("{command}: {}", reply.trim()))),
+                None => {}
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, format!("{command}: no reply")))
+    }
+
+    /// Turns the radio on (listening, with no SIM) or off.
+    pub fn radio(on: bool) -> io::Result<()> {
+        at(if on { "AT+CFUN=1" } else { "AT+CFUN=4" })?;
+        crate::pid1::log(if on { "modem: radio on" } else { "modem: radio off" });
+        Ok(())
+    }
 
     /// Starts the modem: its files, then the file server, then the starter, which
     /// keeps running and watching the modem.
@@ -178,6 +245,15 @@ mod tests {
         assert_eq!(control("ctl.start", "dhcpcd_wlan0:-B"), Some(("init.svc.dhcpcd_wlan0".to_string(), "running", false)));
         assert_eq!(control("ctl.start", "../x"), None);
         assert_eq!(control("ctl.bogus", "x"), None);
+    }
+
+    #[test]
+    fn knows_when_a_reply_ends() {
+        assert_eq!(reply_finished("AT+CFUN=1\r\r\n"), None);
+        assert_eq!(reply_finished("\r\n+CFUN: 1\r\n\r\nOK\r\n"), Some(true));
+        assert_eq!(reply_finished("\r\n+CME ERROR: 10\r\n"), Some(false));
+        assert_eq!(reply_finished("ERROR\r\n"), Some(false));
+        assert_eq!(reply_finished("+COPS: (1,\"OK\")"), None);
     }
 
     #[test]

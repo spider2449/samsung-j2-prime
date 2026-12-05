@@ -892,8 +892,8 @@ signal read -109 to -114 dBm, with one -70 to -87 dBm, and stations were heard.
 ## GPS
 
 The GPS page and the `gps` console commands (`src/gps.rs`) run MediaTek's stock
-daemon, which drives the receiver in the combo chip. **No fix yet**: the receiver
-runs and reports once a second, but saw no satellite in 12 minutes outdoors.
+daemon, which drives the receiver in the combo chip. It gets a fix outdoors once
+the modem's radio is on, which GPS now turns on as it starts and off as it stops.
 
 - `/system/xbin/mnld mnld factory` runs the closed position engine (`libmnl.so`)
   without the Android framework's HAL. It powers the receiver through
@@ -908,8 +908,9 @@ runs and reports once a second, but saw no satellite in 12 minutes outdoors.
   `wait_event_interruptible` while it returns 0), taking a whole CPU, and SIGKILL
   does not end it; only a restart does.
 - The receiver's clock is shared with the modem (co-VCTCXO, whose frequency the
-  modem corrects). The modem did not run under this init then, which may be why no
-  satellite was heard. It does now (see Modem).
+  modem corrects from the cells it hears). Without the modem, or with its radio
+  off, the receiver heard no satellite in 12 minutes outdoors; with the radio on
+  (`AT+CFUN=1`, no SIM needed) it got a fix. See Modem.
 
 ## Properties
 
@@ -944,7 +945,7 @@ around it (`AT+COPS=?` lists the four Taiwanese operators on LTE).
   `vold.decrypt=trigger_restart_framework`, which it waits for as it would for
   Android's vold.
 - `/dev/ttyC0` is its AT port, as Android's radio daemon uses it. It allows one
-  open at a time. The radio starts off (`+CFUN: 4`); `AT+CFUN=1` turns it on.
+  open at a time. The radio starts off (`+CFUN: 4`); `AT+CFUN=1` turns it on, as GPS does.
 
 ## GPU
 
@@ -984,7 +985,7 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | Shown on the devices page. No light sensor was found |
 | Vibrator | `timed_output/vibrator` (`sec_vib`) | Works (see Devices page) |
 | Keys | `mtk-kpd`, `gpio_keys` | Volume and home work (see Devices page) |
-| GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | Runs, no fix yet (see GPS) |
+| GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | Gets a fix with the modem's radio on (see GPS) |
 | FM radio | `fm` driver | Works, with the headset cable as its antenna (see FM radio) |
 | microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Mounted on /mnt/sdcard when inserted (see Devices page) |
 | Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd` | Runs and hears the cells; no SIM here, no radio daemon (see Modem) |
