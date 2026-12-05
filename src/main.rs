@@ -72,6 +72,10 @@ mod storage;
 #[cfg(any(target_os = "linux", test))]
 mod terminal;
 #[cfg(any(target_os = "linux", test))]
+// Only the init uses it; host tests build the decisions alone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod thermal;
+#[cfg(any(target_os = "linux", test))]
 mod transfer;
 #[cfg(any(target_os = "linux", test))]
 mod ui;

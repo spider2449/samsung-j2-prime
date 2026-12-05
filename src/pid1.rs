@@ -17,6 +17,7 @@ use crate::bluetooth;
 use crate::camera;
 use crate::charger;
 use crate::supply;
+use crate::thermal::{self, Action as ThermalAction};
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
 use crate::input::{self, Action, PowerKey, Touch, EVENT_LEN};
@@ -174,6 +175,20 @@ const AED_REBOOT_REASON: &str = "/proc/aed/reboot-reason";
 const FAULT: Option<&str> = option_env!("J2_FAULT");
 const STABLE_UPTIME_TEST: Option<&str> = option_env!("J2_STABLE_S");
 const NETWORK_LIMIT_TEST: Option<&str> = option_env!("J2_NETWORK_LIMIT_S");
+const THERMAL_ZONES: &str = "/sys/class/thermal";
+const THERMAL_STATE: &str = "/run/thermal-state";
+const THERMAL_CHECK: Duration = Duration::from_secs(10);
+const CPU_ZONE: &str = "mtktscpu";
+// The zone sec_battery registers, from POWER_SUPPLY_TEMP. There is no mtktsbattery.
+const BATTERY_ZONE: &str = "battery";
+// MediaTek's own limit. The kernel accepts cpufreq's scaling_max_freq but the DVFS
+// driver ignores it: under load the CPU stayed at 1443000. Writing 0 removes it.
+const CPU_FREQUENCY_LIMIT: &str = "/proc/cpufreq/cpufreq_limited_max_freq_by_user";
+// One of the speeds this CPU lists, a little over half of the top speed of 1443000.
+const CPU_CAPPED_KHZ: &str = "819000";
+const CPU_CAP_DEGREES: i64 = 80;
+// Replaces the limit in an image built to test the protection. Never leave one flashed.
+const CPU_CAP_TEST_DEGREES: Option<&str> = option_env!("J2_CPU_CAP_C");
 
 /// The file bionic maps for system properties. There is no property service, so
 /// these values are fixed at boot. The Wi-Fi chip's launcher waits for
@@ -937,7 +952,7 @@ static PERSISTENT_LOG_ON: Mutex<bool> = Mutex::new(false);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 /// Each service's last heartbeat, as whole seconds since `STARTED` plus one, by
 /// `Service::index`. Zero means not watched.
-static HEARTBEATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static HEARTBEATS: [AtomicU64; Service::COUNT] = [const { AtomicU64::new(0) }; Service::COUNT];
 /// Started by the bootloader in charger mode, so only charging until the power key.
 static CHARGING_ONLY: AtomicBool = AtomicBool::new(false);
 /// Whether the backlight is on and the status page is drawn.
@@ -1396,6 +1411,10 @@ pub fn run() -> ! {
     }
     if let Err(err) = thread::Builder::new().spawn(power_service) {
         log(&format!("power thread failed: {err}"));
+    }
+    // In charger mode too, because charging warms the battery.
+    if let Err(err) = thread::Builder::new().spawn(thermal_service) {
+        log(&format!("thermal thread failed: {err}"));
     }
     if let Err(err) = thread::Builder::new().spawn(power_key) {
         log(&format!("power key thread failed: {err}"));
@@ -2101,6 +2120,58 @@ fn power_service() {
             next_log = now + POWER_LOG_INTERVAL;
         }
         thread::sleep(POWER_CHECK);
+    }
+}
+
+/// Finds a thermal zone by its type and returns millidegrees.
+fn zone_temperature(wanted: &str) -> Option<i64> {
+    for entry in fs::read_dir(THERMAL_ZONES).ok()?.flatten() {
+        let path = entry.path();
+        if fs::read_to_string(path.join("type")).is_ok_and(|name| name.trim() == wanted) {
+            return fs::read_to_string(path.join("temp")).ok()?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// Slows the CPU when it is too hot, and as a last resort turns the phone off.
+fn thermal_service() {
+    let cap_at = CPU_CAP_TEST_DEGREES.and_then(|text| text.parse().ok()).unwrap_or(CPU_CAP_DEGREES);
+    if CPU_CAP_TEST_DEGREES.is_some() {
+        log(&format!("thermal: test image, CPU capped at {cap_at} C, do not leave it flashed"));
+    }
+    let mut policy = thermal::Policy::new(cap_at);
+    // A limit left by a test or an earlier init would otherwise hold until a restart.
+    if let Err(err) = fs::write(CPU_FREQUENCY_LIMIT, "0") {
+        log(&format!("thermal: {CPU_FREQUENCY_LIMIT}: {err}"));
+    }
+    loop {
+        heartbeat(Service::Thermal);
+        let cpu = zone_temperature(CPU_ZONE);
+        let battery = zone_temperature(BATTERY_ZONE);
+        let temperatures = format!("cpu {} battery {}", thermal::describe(cpu), thermal::describe(battery));
+        let result = match policy.decide(cpu, battery) {
+            ThermalAction::None => Ok(()),
+            ThermalAction::Cap => {
+                log(&format!("thermal: capping the CPU at {CPU_CAPPED_KHZ} kHz, {temperatures}"));
+                fs::write(CPU_FREQUENCY_LIMIT, CPU_CAPPED_KHZ)
+            }
+            ThermalAction::Release => {
+                log(&format!("thermal: releasing the CPU, {temperatures}"));
+                fs::write(CPU_FREQUENCY_LIMIT, "0")
+            }
+            ThermalAction::PowerOff => {
+                log(&format!("thermal: too hot, powering off, {temperatures}"));
+                Err(KernelPlatform.power_off())
+            }
+        };
+        if let Err(err) = result {
+            log(&format!("thermal: action failed: {err}"));
+        }
+        let _ = fs::write(THERMAL_STATE, format!("capped: {}
+{temperatures}
+", policy.is_capped()));
+        thread::sleep(THERMAL_CHECK);
     }
 }
 

@@ -501,6 +501,33 @@ and the kernel `s2mu005_set_regulation_voltage: float_voltage 4100`; the battery
 then ran the phone at -238 mA from 4.156 V. Not yet tried: charger mode starting the
 phone, and `direct` without a battery.
 
+## Heat
+
+The stock thermal service does not run, so the kernel's MediaTek thermal zones stay
+`disabled` and nothing else protects the phone from heat. Every 10 seconds the init
+reads two zones from `/sys/class/thermal` (ported from amazing-a32-os):
+
+| Zone type | What it is | Read on 2026-12-05 |
+|---|---|---|
+| `mtktscpu` | CPU | 38.6 C idle, 45.1 C after a few seconds under load |
+| `battery` | `sec_battery`'s `POWER_SUPPLY_TEMP`; there is no `mtktsbattery` | 30.0 C |
+
+`mtktspa` reads -127 C (no sensor) and is not used. At 80 C on the CPU it limits the
+CPU to 819 MHz, and lifts the limit at 70 C. At 95 C on the CPU or 55 C on the
+battery it powers off. It also runs in charger mode. The state is in
+`/run/thermal-state` and changes are logged as `thermal:` lines. The watchdog
+restarts the phone if this loop stops.
+
+The limit is MediaTek's `/proc/cpufreq/cpufreq_limited_max_freq_by_user`, and 0
+removes it. cpufreq's `scaling_max_freq` accepts a value, but the DVFS driver
+ignores it: with 819000 written, two busy loops still ran at 1443000 kHz. With the
+MediaTek limit they ran at 819000 (`cpufreq_oppidx = 4`), and at 1443000 again
+after writing 0. The init clears the limit when it starts.
+
+```sh
+J2_CPU_CAP_C=40 scripts/build-image.sh   # caps at 40 C, to test; never leave it flashed
+```
+
 ## Wi-Fi
 
 The init starts Wi-Fi by itself once `/data` has been tried, with the stock programs
