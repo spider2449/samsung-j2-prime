@@ -6,12 +6,17 @@
 # `samloader detect` is never used: after it, the next session's handshake fails
 # until the phone is restarted.
 #
-# Usage: scripts/flash-boot.sh IMAGE
+# Usage: scripts/flash-boot.sh IMAGE [boot|recovery]
 #   stock image:  phone-tools/downloads/firmware/boot.img
+#   recovery:     a known-good image there boots with Vol Up+Home+Power while a
+#                 test kernel on boot does not, and keeps /proc/last_kmsg, which a
+#                 pass through Download mode clears
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-image=${1:?usage: scripts/flash-boot.sh IMAGE}
+image=${1:?usage: scripts/flash-boot.sh IMAGE [boot|recovery]}
+partition=${2:-boot}
+case $partition in boot|recovery) ;; *) echo "partition must be boot or recovery" >&2; exit 1 ;; esac
 adb="$root/phone-tools/platform-tools/adb.exe"
 samloader="$root/phone-tools/downloads/samloader-rs/samloader.exe"
 work="$root/target/flash"
@@ -24,11 +29,11 @@ if [ "$size" -gt "$partition_bytes" ]; then
 fi
 head -c 8 "$image" | grep -q 'ANDROID!' || { echo "$image is not a boot image" >&2; exit 1; }
 
-# Odin packages name the file after the PIT entry, which maps it to BOOT.
+# Odin packages name the file after the PIT entry, which maps it to BOOT or RECOVERY.
 rm -rf "$work"; mkdir -p "$work/tar"
-cp "$image" "$work/tar/boot.img"
-tar -C "$work/tar" -H ustar -cf "$work/boot.tar" boot.img
-echo "flashing $image ($(md5sum < "$image" | cut -c1-32))"
+cp "$image" "$work/tar/$partition.img"
+tar -C "$work/tar" -H ustar -cf "$work/boot.tar" "$partition.img"
+echo "flashing $image ($(md5sum < "$image" | cut -c1-32)) to $partition"
 
 download_mode() {
     powershell -NoProfile -Command \

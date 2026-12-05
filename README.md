@@ -123,6 +123,45 @@ opens `/dev/null` for them and calls `abort()` if it cannot. The first image had
 `/dev/null`: the init died before `main`, the kernel panicked and the phone restarted
 in a loop, before USB came up and before the fail-safe could run.
 
+## Own kernel
+
+The phone can run a kernel built here from Samsung's 3.18.19 source instead of the
+stock one. Built on 2026-12-05 and running since, with the same init: touch, screen,
+`/data`, modem, SD card, battery and Wi-Fi came up as before. The camera, audio, FM,
+GPS, Bluetooth and the GPU page are not yet re-checked on it.
+
+```sh
+wsl -d Ubuntu-24.04 -- bash /mnt/f/coding/otherPrj/samsung-j2-prime/scripts/build-kernel.sh
+# then copy ~/.cache/j2-kernel/out/arch/arm/boot/zImage to target/j2-zImage
+J2_KERNEL=target/j2-zImage scripts/build-image.sh
+```
+
+From Git Bash, put `MSYS_NO_PATHCONV=1` before `wsl`, or the path is rewritten.
+
+- Source: `speck99/kernel_samsung_grandpplte` (3.18.19, `grandpplte_defconfig`,
+  project `titan6737t_phone_m`), in `~/.cache/j2-kernel` in WSL because the tree
+  needs a case-sensitive filesystem. Its global functions match the stock kernel's
+  `kallsyms` but for 25 that only stock has (Wi-Fi TDLS, `tima_read`,
+  `ion_handle_get_by_id`, `imx219_update_sysfs_information`,
+  `take_dentry_name_snapshot`), so it is a little older than ASA5. Its source
+  files are the same ones the stock image names.
+- Compiler: AOSP `arm-eabi-4.8`, which the stock kernel names (`gcc version 4.8
+  (GCC)`); the zImage comes out 6833608 bytes against stock's 6832712. **GCC 4.9
+  does not work**: its kernel was 790 KB larger and hung at the Samsung logo before
+  the RAM console started, so nothing was logged.
+- Host fixes: `HOSTCFLAGS=-fcommon` for the old `dtc`; the touch firmware exists
+  only as `.fw.ihex` and is converted before make; `-Wno-error=array-bounds` is
+  kept for GCC 4.9.
+- The stock device tree section (Samsung `DTBH`, five DTBs) is kept; the stock
+  kernel has no `/proc/config.gz` or `IKCFG`.
+
+To test a kernel safely, a known-good image goes on recovery:
+`scripts/flash-boot.sh target/j2-boot-stock-kernel.img recovery` (stock kernel and
+our init; Samsung's own `recovery.img` is in the AP tar). If a test kernel on boot
+hangs, Vol Down+Power restarts and Vol Up+Home+Power then starts recovery, with
+ssh, and `/proc/last_kmsg` holds the last kernel's log, which Download mode does
+not always keep.
+
 ## Behavior
 
 As PID 1 the init mounts `/dev`, `/dev/pts`, `/proc`, `/sys` and `/run`, makes the

@@ -138,21 +138,24 @@ fn write_boot_image(out: &str, image: Vec<u8>) -> Result {
 
 fn repack(template: &str, ramdisk: &str, out: &str) -> Result {
     let template = load(template)?;
-    let mut image = template.with_ramdisk(read(ramdisk)?);
-    // The signature after the marker no longer matches, so only the marker is kept,
-    // padded to a page as Magisk does.
+    let image = template.with_ramdisk(read(ramdisk)?);
+    write_boot_image(out, keep_marker(&template, image).build())
+}
+
+fn repack_kernel(template: &str, kernel: &str, ramdisk: &str, out: &str) -> Result {
+    let template = load(template)?;
+    let image = template.with_kernel_and_ramdisk(read(kernel)?, read(ramdisk)?);
+    write_boot_image(out, keep_marker(&template, image).build())
+}
+
+/// The signature after Samsung's marker no longer matches, so only the marker is
+/// kept, padded to a page as Magisk does.
+fn keep_marker(template: &BootImage, mut image: BootImage) -> BootImage {
     if template.trailer.starts_with(SAMSUNG_MARKER) {
         image.trailer = SAMSUNG_MARKER.to_vec();
         image.trailer.resize(image.page_size(), 0);
     }
-    write_boot_image(out, image.build())
-}
-
-fn repack_kernel(template: &str, kernel: &str, ramdisk: &str, out: &str) -> Result {
-    let image = load(template)?
-        .with_kernel_and_ramdisk(read(kernel)?, read(ramdisk)?)
-        .build();
-    write_boot_image(out, image)
+    image
 }
 
 fn run(args: &[String]) -> Result {
