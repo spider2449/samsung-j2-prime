@@ -72,8 +72,8 @@ const POLLIN: c_short = 1;
 const WNOHANG: c_int = 1;
 const MS_RDONLY: c_ulong = 1;
 const MS_NOATIME: c_ulong = 1024;
-const S_IFCHR: c_uint = 0o020000;
-const S_IFBLK: c_uint = 0o060000;
+pub(crate) const S_IFCHR: c_uint = 0o020000;
+pub(crate) const S_IFBLK: c_uint = 0o060000;
 
 const SYSLOG_ACTION_READ_ALL: c_int = 3;
 const SYSLOG_ACTION_CONSOLE_LEVEL: c_int = 8;
@@ -722,6 +722,8 @@ static CHARGING_ONLY: AtomicBool = AtomicBool::new(false);
 static SCREEN_ON: AtomicBool = AtomicBool::new(true);
 /// When the screen last turned on, in milliseconds since `STARTED`.
 static SCREEN_ON_AT: AtomicU64 = AtomicU64::new(0);
+/// Whether the devices page has the proximity sensor on.
+static PROXIMITY_ON: AtomicBool = AtomicBool::new(false);
 /// The thread that draws the page, woken when the screen turns on.
 static SCREEN_THREAD: OnceLock<thread::Thread> = OnceLock::new();
 /// What the panel reacts to, taken by the screen thread, which is unparked for each.
@@ -745,6 +747,10 @@ enum PanelInput {
     /// An accelerometer reading for the level page, or that reading failed and why.
     Acceleration(crate::level::Reading),
     LevelEnded(String),
+    /// A key besides power was pressed.
+    Key(u16),
+    /// Readings for the devices page.
+    Devices(crate::devices::Snapshot),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -861,6 +867,83 @@ fn level_request(reader: &mut Option<LevelReader>, panel: &mut Ui, on: bool) {
                 log(&format!("level: accelerometer failed: {err}"));
                 panel.level_ended(format!("Sensor failed: {err}"));
             }
+        }
+    }
+}
+
+/// Reads the proximity sensor, the jack and the card for the devices page. The
+/// sensor is on only while this runs.
+struct DevicesReader {
+    stop: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+const DEVICES_INTERVAL: Duration = Duration::from_millis(250);
+
+impl DevicesReader {
+    fn start() -> Self {
+        let proximity = crate::devices::set_proximity(true);
+        if let Err(err) = &proximity {
+            log(&format!("devices: proximity sensor failed: {err}"));
+        }
+        PROXIMITY_ON.store(proximity.is_ok(), Ordering::Release);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let proximity_on = proximity.is_ok();
+        let thread = thread::spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                send_to_panel(PanelInput::Devices(crate::devices::snapshot(proximity_on)));
+                thread::sleep(DEVICES_INTERVAL);
+            }
+        });
+        DevicesReader { stop, thread }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.thread.join();
+        if PROXIMITY_ON.swap(false, Ordering::AcqRel) {
+            if let Err(err) = crate::devices::set_proximity(false) {
+                log(&format!("devices: proximity sensor off failed: {err}"));
+            }
+        }
+    }
+}
+
+/// What the panel loop owns besides the panel: the things its pages start.
+#[derive(Default)]
+struct PanelWork {
+    live: Option<LiveView>,
+    live_count: u32,
+    shell: Option<ConsoleShell>,
+    level: Option<LevelReader>,
+    devices: Option<DevicesReader>,
+}
+
+impl PanelWork {
+    /// Acts on a request from the panel: at once for what the loop owns, else on
+    /// the worker thread.
+    fn route(&mut self, panel: &mut Ui, request: Request) {
+        match request {
+            Request::Live(_) | Request::StopLive => live_request(&mut self.live, &mut self.live_count, panel, request),
+            Request::Level(on) => level_request(&mut self.level, panel, on),
+            Request::Devices(on) => self.set_devices(on),
+            Request::TerminalSize { .. } | Request::TerminalInput(_) => console_request(&mut self.shell, panel, request),
+            request => match PANEL_REQUESTS.get() {
+                Some(requests) => {
+                    let _ = requests.send(request);
+                }
+                None => panel.set_message("Not available".to_string()),
+            },
+        }
+    }
+
+    fn set_devices(&mut self, on: bool) {
+        if let Some(running) = self.devices.take() {
+            running.stop();
+        }
+        if on {
+            self.devices = Some(DevicesReader::start());
         }
     }
 }
@@ -1056,6 +1139,14 @@ pub fn run() -> ! {
     }
     // Charger mode shows no status page, so it does not read touches.
     if !charging_only {
+        for (name, node) in [("gpio_keys", "/dev/input-gpio-keys"), ("ACCDET", "/dev/input-accdet")] {
+            if let Err(err) = thread::Builder::new().spawn(move || key_service(name, node)) {
+                log(&format!("keys: {name} thread failed: {err}"));
+            }
+        }
+        if let Err(err) = thread::Builder::new().spawn(crate::devices::card_service) {
+            log(&format!("sdcard thread failed: {err}"));
+        }
         if let Err(err) = thread::Builder::new().spawn(touch_service) {
             log(&format!("touch thread failed: {err}"));
         }
@@ -1260,10 +1351,7 @@ fn run_status_screen() -> io::Result<()> {
     }
     let mut frame = 0u32;
     let mut panel = Ui::default();
-    let mut live: Option<LiveView> = None;
-    let mut live_count = 0u32;
-    let mut shell: Option<ConsoleShell> = None;
-    let mut level: Option<LevelReader> = None;
+    let mut work = PanelWork::default();
     // Read every interval, not on each redraw for a touch, because it reads the log.
     let mut status: Option<(Instant, Status)> = None;
     let mut last_use = Instant::now();
@@ -1299,24 +1387,26 @@ fn run_status_screen() -> io::Result<()> {
                             continue;
                         }
                         if let Some(request) = panel.touch(position) {
-                            if matches!(request, Request::Live(_) | Request::StopLive) {
-                                live_request(&mut live, &mut live_count, &mut panel, request);
-                                continue;
-                            }
-                            if let Request::Level(on) = request {
-                                level_request(&mut level, &mut panel, on);
-                                continue;
-                            }
-                            if matches!(request, Request::TerminalSize { .. } | Request::TerminalInput(_)) {
-                                console_request(&mut shell, &mut panel, request);
-                                continue;
-                            }
-                            match PANEL_REQUESTS.get() {
-                                Some(requests) => {
-                                    let _ = requests.send(request);
-                                }
-                                None => panel.set_message("Not available".to_string()),
-                            }
+                            work.route(&mut panel, request);
+                        }
+                    }
+                    // Keys work with the screen off too, but only home wakes it.
+                    PanelInput::Key(code) => {
+                        let home = crate::devices::key_action(code) == crate::devices::KeyAction::Home;
+                        if SCREEN_ON.load(Ordering::Acquire) || home {
+                            last_use = Instant::now();
+                        }
+                        if home && !SCREEN_ON.load(Ordering::Acquire) {
+                            set_screen(true);
+                            was_on = true;
+                        }
+                        if let Some(request) = panel.key(code) {
+                            work.route(&mut panel, request);
+                        }
+                    }
+                    PanelInput::Devices(snapshot) => {
+                        if work.devices.is_some() {
+                            panel.set_devices(snapshot);
                         }
                     }
                     PanelInput::Networks(networks) => panel.set_networks(networks),
@@ -1332,7 +1422,7 @@ fn run_status_screen() -> io::Result<()> {
                     // never let it turn off.
                     PanelInput::TerminalOutput(bytes) => panel.terminal_output(&bytes),
                     PanelInput::TerminalEnded => {
-                        if let Some(mut ended) = shell.take() {
+                        if let Some(mut ended) = work.shell.take() {
                             // The reaper may have collected it first.
                             let status = with_child_waited(|| ended.child.wait())
                                 .map_or_else(|_| "exited".to_string(), |status| status.to_string());
@@ -1342,20 +1432,20 @@ fn run_status_screen() -> io::Result<()> {
                     }
                     // Watching the level, like watching live video, keeps the screen on.
                     PanelInput::Acceleration(reading) => {
-                        if level.is_some() {
+                        if work.level.is_some() {
                             last_use = Instant::now();
                             panel.set_reading(reading);
                         }
                     }
                     PanelInput::LevelEnded(message) => {
-                        if let Some(ended) = level.take() {
+                        if let Some(ended) = work.level.take() {
                             ended.stop();
                             panel.level_ended(message);
                         }
                     }
                     // Frames from a view already stopped or replaced are dropped.
                     PanelInput::LiveFrame(number) => {
-                        let Some(view) = live.as_mut().filter(|view| view.number == number) else { continue };
+                        let Some(view) = work.live.as_mut().filter(|view| view.number == number) else { continue };
                         let image = view.frame.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
                         if let Some(image) = image {
                             last_use = Instant::now();
@@ -1364,8 +1454,8 @@ fn run_status_screen() -> io::Result<()> {
                         }
                     }
                     PanelInput::LiveEnded(number, message) => {
-                        if live.as_ref().is_some_and(|view| view.number == number) {
-                            live_request(&mut live, &mut live_count, &mut panel, Request::StopLive);
+                        if work.live.as_ref().is_some_and(|view| view.number == number) {
+                            work.route(&mut panel, Request::StopLive);
                             last_use = Instant::now();
                             panel.live_ended(message);
                         }
@@ -1383,8 +1473,9 @@ fn run_status_screen() -> io::Result<()> {
             if !SCREEN_ON.load(Ordering::Acquire) && was_on {
                 // Nothing typed stays on the panel, and live video stops.
                 panel.reset();
-                live_request(&mut live, &mut live_count, &mut panel, Request::StopLive);
-                level_request(&mut level, &mut panel, false);
+                work.route(&mut panel, Request::StopLive);
+                work.route(&mut panel, Request::Level(false));
+                work.route(&mut panel, Request::Devices(false));
             }
             was_on = SCREEN_ON.load(Ordering::Acquire);
         }
@@ -1463,7 +1554,25 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                 Err(err) => say(format!("Photo failed: {err}")),
             },
             // Handled by the panel loop, which owns the shell; never sent here.
-            Request::TerminalSize { .. } | Request::TerminalInput(_) | Request::Level(_) => {}
+            Request::TerminalSize { .. } | Request::TerminalInput(_) | Request::Level(_) | Request::Devices(_) => {}
+            Request::Hardware(command) => match hardware_command(command) {
+                Ok(text) => say(capitalize(&text)),
+                Err(err) => say(format!("Failed: {err}")),
+            },
+            Request::Echo { headset_microphone, output, volume } => {
+                let input = if headset_microphone { crate::audio::Input::Headset } else { crate::audio::Input::Main };
+                match crate::audio::record(input, Duration::from_secs(3)) {
+                    Ok(samples) => {
+                        let (peak, _) = crate::audio::level(&samples);
+                        say(format!("Playing back: peak {:.0} dB", crate::audio::decibels(peak)));
+                        match crate::audio::play(output, volume, &samples) {
+                            Ok(()) => say(format!("Heard {:.0} dB at the peak, from the {}", crate::audio::decibels(peak), input.name())),
+                            Err(err) => say(format!("Playback failed: {err}")),
+                        }
+                    }
+                    Err(err) => say(format!("Recording failed: {err}")),
+                }
+            }
             Request::Bluetooth(on) => match KernelPlatform.bluetooth(Some(on)) {
                 Ok(report) => say(report.lines().next().unwrap_or_default().to_string()),
                 Err(err) => say(format!("Bluetooth failed: {err}")),
@@ -1477,6 +1586,11 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
             }
         }
     }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| first.to_uppercase().chain(characters).collect())
 }
 
 fn read_charging(frame: u32) -> screen::Charging {
@@ -1576,6 +1690,12 @@ fn run_power_key() -> io::Result<()> {
         let action = if wait_readable(&device, timeout)? {
             let mut raw = [0u8; EVENT_LEN];
             device.read_exact(&mut raw)?;
+            // The keypad also has volume down and home.
+            if let Some((code, true)) = input::key_event(&raw) {
+                if code != input::KEY_POWER {
+                    other_key(code);
+                }
+            }
             input::parse_event(&raw).and_then(|event| key.event(event, start.elapsed()))
         } else {
             key.tick(start.elapsed())
@@ -1595,6 +1715,90 @@ fn run_power_key() -> io::Result<()> {
             }
             None => {}
         }
+    }
+}
+
+/// Runs a hardware command from the console or the panel, and describes the result.
+fn hardware_command(command: crate::devices::Command) -> io::Result<String> {
+    use crate::audio;
+    use crate::devices::{self, Command};
+    match command {
+        Command::Vibrate(ms) => devices::vibrate(ms).map(|()| format!("vibrating for {ms} ms")),
+        Command::Torch { front, on } => devices::set_torch(front, on)
+            .map(|()| format!("{} light {}", if front { "front" } else { "rear" }, if on { "on" } else { "off" })),
+        Command::Proximity => {
+            // On just for this reading, unless the devices page already has it on.
+            let was_on = PROXIMITY_ON.load(Ordering::Acquire);
+            if !was_on {
+                devices::set_proximity(true)?;
+                thread::sleep(Duration::from_millis(300));
+            }
+            let reading = devices::read_proximity();
+            if !was_on {
+                devices::set_proximity(false)?;
+            }
+            match reading {
+                Some((raw, near)) => Ok(format!("proximity {raw}, {}", if near { "near" } else { "far" })),
+                None => Err(io::Error::other("no reading")),
+            }
+        }
+        Command::Card => Ok(format!("sdcard: {} (mounted on {})", devices::card().text(), devices::CARD_DIR)),
+        Command::Play { output, volume, file } => {
+            let samples = match &file {
+                Some(path) => audio::parse_wav(&fs::read(path)?).map_err(io::Error::other)?,
+                None => audio::chime(),
+            };
+            let started = Instant::now();
+            audio::play(output, volume, &samples)?;
+            log(&format!("sound: played {} s on the {}", samples.len() as u32 / audio::RATE, output.name()));
+            Ok(format!("played {:.1} s on the {} at volume {volume}", started.elapsed().as_secs_f32(), output.name()))
+        }
+        Command::Record { seconds, path, headset } => {
+            let input = if headset { audio::Input::Headset } else { audio::Input::Main };
+            let samples = audio::record(input, Duration::from_secs(u64::from(seconds)))?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+            file.write_all(&audio::wav(&samples))?;
+            let (peak, rms) = audio::level(&samples);
+            Ok(format!(
+                "recorded {seconds} s from the {}: peak {:.0} dB, average {:.0} dB of full scale",
+                input.name(),
+                audio::decibels(peak),
+                audio::decibels(rms)
+            ))
+        }
+    }
+}
+
+/// A key besides power: logged, and passed to the panel.
+fn other_key(code: u16) {
+    log(&format!("key: {}", crate::devices::key_name(code).map_or_else(|| format!("code {code}"), str::to_string)));
+    if !CHARGING_ONLY.load(Ordering::Acquire) {
+        send_to_panel(PanelInput::Key(code));
+    }
+}
+
+/// Reads the keys of another input device, such as `gpio_keys` (volume up and
+/// home) or `ACCDET` (the headset's button). A failure leaves the rest running.
+fn key_service(name: &'static str, node: &'static str) {
+    let result = (|| -> io::Result<()> {
+        let (major, minor) = find_input_device(name)?;
+        make_device(node, S_IFCHR | 0o600, major, minor)?;
+        let mut device = File::open(node)?;
+        let mut buffer = [0u8; EVENT_LEN * 16];
+        loop {
+            let length = device.read(&mut buffer)?;
+            if length == 0 || length % EVENT_LEN != 0 {
+                return Err(io::Error::other(format!("read {length} bytes, not whole events")));
+            }
+            for raw in buffer[..length].as_chunks::<EVENT_LEN>().0 {
+                if let Some((code, true)) = input::key_event(raw) {
+                    other_key(code);
+                }
+            }
+        }
+    })();
+    if let Err(err) = result {
+        log(&format!("keys: {name} stopped: {err}"));
     }
 }
 
@@ -1658,7 +1862,7 @@ fn find_input_device(wanted: &str) -> io::Result<(u32, u32)> {
 
 /// The sysfs directory of the input device with this name, such as
 /// `/sys/class/input/input4`, where its driver's settings are.
-fn find_input_dir(wanted: &str) -> io::Result<std::path::PathBuf> {
+pub(crate) fn find_input_dir(wanted: &str) -> io::Result<std::path::PathBuf> {
     for entry in fs::read_dir(SYS_INPUT)? {
         let path = entry?.path();
         if fs::read_to_string(path.join("name")).is_ok_and(|name| name.trim() == wanted) {
@@ -1995,6 +2199,10 @@ impl Platform for KernelPlatform {
         Ok(format!("{}, saved to {path}", describe_photo(camera, &photo)))
     }
 
+    fn hardware(&self, command: crate::devices::Command) -> io::Result<String> {
+        hardware_command(command)
+    }
+
     fn web_password(&self, password: Option<&str>) -> io::Result<String> {
         match password {
             None => {}
@@ -2218,7 +2426,7 @@ pub(crate) fn write_private_file(path: &str, contents: &str) -> io::Result<()> {
     File::open(SETTINGS_DIR)?.sync_all()
 }
 
-fn make_device(path: &str, mode: c_uint, major: u32, minor: u32) -> io::Result<()> {
+pub(crate) fn make_device(path: &str, mode: c_uint, major: u32, minor: u32) -> io::Result<()> {
     let path = cstring(path)?;
     // SAFETY: `path` is a valid NUL-terminated string for the call duration.
     if unsafe { mknod(path.as_ptr(), mode, makedev(major, minor)) } == 0 {

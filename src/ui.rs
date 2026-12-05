@@ -2,6 +2,8 @@
 //! amazing-a32-os, laid out for this 540x960 screen. It has no I/O: it takes touches
 //! and status text, and returns requests, so it runs on the host in unit tests.
 
+use crate::audio::{Output, VOLUME_STEPS};
+use crate::devices::{self, KeyAction, Snapshot};
 use crate::display::{Canvas, Rect, Rgb, ACCENT, BACKGROUND, FOREGROUND};
 use crate::level::{self, Level, Reading};
 use crate::photo;
@@ -29,8 +31,14 @@ pub const HEIGHT: u32 = 960;
 // Buttons leave space around them, so that a finger on the space presses nothing.
 const BUTTON_GAP: u32 = 8;
 const BOTTOM_ROW: Rect = Rect { x: MARGIN, y: HEIGHT - MARGIN - 74, width: WIDTH - MARGIN * 2, height: 74 };
-/// The home page has six buttons, in two rows: six to a row do not fit CONSOLE.
+/// The home page has three rows of three buttons: more to a row do not fit CONSOLE.
 const HOME_UPPER_ROW: Rect = Rect { y: BOTTOM_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
+const HOME_TOP_ROW: Rect = Rect { y: HOME_UPPER_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
+/// The devices page: a value per line, from this height down.
+const DEVICES_TOP: u32 = 130;
+const DEVICES_LINE: u32 = 92;
+/// Volume when the init starts, of VOLUME_STEPS.
+const START_VOLUME: u8 = crate::audio::DEFAULT_VOLUME;
 const FIRST_ACTION: Rect = Rect { x: 60, y: 220, width: WIDTH - 120, height: 96 };
 const SECOND_ACTION: Rect = Rect { x: 60, y: 360, width: WIDTH - 120, height: 96 };
 // Below both of the above, so that a double tap on one cannot press this.
@@ -103,6 +111,13 @@ pub enum Request {
     TerminalInput(Vec<u8>),
     /// Starts or stops reading the accelerometer, for the level page.
     Level(bool),
+    /// Starts or stops reading the proximity sensor, jack and card, for the
+    /// devices page.
+    Devices(bool),
+    /// Runs a hardware command, such as the vibrator or a chime.
+    Hardware(devices::Command),
+    /// Records a few seconds from the microphone, then plays them back.
+    Echo { headset_microphone: bool, output: Output, volume: u8 },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -135,6 +150,7 @@ enum Page {
     Camera,
     Console,
     Level,
+    Devices,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -177,6 +193,13 @@ enum Press {
     OpenLevel,
     /// Takes the level shown now as zero, or forgets the zero taken.
     ZeroLevel,
+    OpenDevices,
+    Vibrate,
+    ToggleTorch,
+    /// A chime on the headset when one is in, else on the speaker.
+    Chime,
+    Earpiece,
+    Echo,
 }
 
 struct Button {
@@ -238,6 +261,21 @@ pub struct Ui {
     /// and the level taken as zero. The zero lasts until it is cleared.
     reading: Option<Reading>,
     zero: Option<Level>,
+    /// The devices page: the last readings, the last key pressed, whether the
+    /// torch is on. The volume is for every sound the panel plays.
+    devices: Snapshot,
+    last_key: Option<&'static str>,
+    torch: Torch,
+    volume: u8,
+}
+
+/// Which LED the devices page has on: TORCH steps through them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Torch {
+    #[default]
+    Off,
+    Rear,
+    Front,
 }
 
 impl Default for Ui {
@@ -262,6 +300,10 @@ impl Default for Ui {
             drag: None,
             reading: None,
             zero: None,
+            devices: Snapshot::default(),
+            last_key: None,
+            torch: Torch::Off,
+            volume: START_VOLUME,
         }
     }
 }
@@ -288,6 +330,44 @@ impl Ui {
             self.message = message;
         }
         self.reading = None;
+    }
+
+    /// New readings for the devices page.
+    pub fn set_devices(&mut self, snapshot: Snapshot) {
+        self.devices = snapshot;
+    }
+
+    /// A key besides power was pressed. Volume keys set the volume, and home goes
+    /// to the home page, which may stop what the page left had running.
+    pub fn key(&mut self, code: u16) -> Option<Request> {
+        if let Some(name) = devices::key_name(code) {
+            self.last_key = Some(name);
+        }
+        match devices::key_action(code) {
+            KeyAction::VolumeUp | KeyAction::VolumeDown => {
+                let up = devices::key_action(code) == KeyAction::VolumeUp;
+                self.volume = if up { (self.volume + 1).min(VOLUME_STEPS) } else { self.volume.saturating_sub(1) };
+                if self.page != Page::Home {
+                    self.message = format!("Volume {}/{VOLUME_STEPS}", self.volume);
+                }
+                None
+            }
+            KeyAction::Home if self.page != Page::Home => {
+                // Nothing pressed on the page that is left.
+                self.pressed = None;
+                self.act(Press::Home)
+            }
+            _ => None,
+        }
+    }
+
+    /// Where sound goes: the headset when one is in.
+    fn output(&self) -> Output {
+        if self.devices.headset.is_some() {
+            Output::Headset
+        } else {
+            Output::Speaker
+        }
     }
 
     fn level(&self) -> Option<Level> {
@@ -451,6 +531,11 @@ impl Ui {
             self.reading = None;
             return Some(Request::Level(false));
         }
+        // And the proximity sensor.
+        if page == Page::Devices && self.page != Page::Devices {
+            self.message.clear();
+            return Some(Request::Devices(false));
+        }
         if self.page != page && request.is_none() {
             self.message.clear();
         }
@@ -471,6 +556,39 @@ impl Ui {
                 self.page = Page::Level;
                 self.reading = None;
                 return Some(Request::Level(true));
+            }
+            Press::OpenDevices => {
+                self.page = Page::Devices;
+                return Some(Request::Devices(true));
+            }
+            Press::Vibrate => return Some(Request::Hardware(devices::Command::Vibrate(400))),
+            // Off, the rear LED, the front LED, off. Turning one on turns the other off.
+            Press::ToggleTorch => {
+                let (next, command) = match self.torch {
+                    Torch::Off => (Torch::Rear, devices::Command::Torch { front: false, on: true }),
+                    Torch::Rear => (Torch::Front, devices::Command::Torch { front: true, on: true }),
+                    Torch::Front => (Torch::Off, devices::Command::Torch { front: true, on: false }),
+                };
+                self.torch = next;
+                return Some(Request::Hardware(command));
+            }
+            Press::Chime => {
+                self.message = format!("Chime on the {}", self.output().name());
+                let command = devices::Command::Play { output: self.output(), volume: self.volume, file: None };
+                return Some(Request::Hardware(command));
+            }
+            Press::Earpiece => {
+                self.message = "Chime on the earpiece, at the top".to_string();
+                let command = devices::Command::Play { output: Output::Earpiece, volume: self.volume, file: None };
+                return Some(Request::Hardware(command));
+            }
+            Press::Echo => {
+                self.message = "Recording 3 s: speak now".to_string();
+                return Some(Request::Echo {
+                    headset_microphone: self.devices.headset == Some(1),
+                    output: self.output(),
+                    volume: self.volume,
+                });
             }
             Press::ZeroLevel => {
                 self.zero = match self.zero {
@@ -616,15 +734,35 @@ impl Ui {
                 ("CAMERA", Press::OpenCamera),
                 ("CONSOLE", Press::OpenConsole),
                 ("LEVEL", Press::OpenLevel),
+                ("DEVICES", Press::OpenDevices),
                 ("POWER", Press::OpenPower),
             ]
             .into_iter()
             .enumerate()
             .map(|(index, (label, press))| {
-                let row = if index < 3 { HOME_UPPER_ROW } else { BOTTOM_ROW };
+                let row = [HOME_TOP_ROW, HOME_UPPER_ROW, BOTTOM_ROW][index / 3];
                 Button::new(split(row, 3, index as u32 % 3), label, press)
             })
             .collect(),
+            Page::Devices => {
+                let label = match self.torch {
+                    Torch::Off => "TORCH",
+                    Torch::Rear => "REAR ON",
+                    Torch::Front => "FRONT ON",
+                };
+                let mut torch = Button::new(split(HOME_UPPER_ROW, 3, 1), label, Press::ToggleTorch);
+                if self.torch != Torch::Off {
+                    torch.color = PRESSED;
+                }
+                vec![
+                    Button::new(split(HOME_UPPER_ROW, 3, 0), "VIBRATE", Press::Vibrate),
+                    torch,
+                    Button::new(split(HOME_UPPER_ROW, 3, 2), "CHIME", Press::Chime),
+                    Button::new(split(BOTTOM_ROW, 3, 0), "EARPIECE", Press::Earpiece),
+                    Button::new(split(BOTTOM_ROW, 3, 1), "RECORD", Press::Echo),
+                    Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home),
+                ]
+            }
             Page::Level => {
                 let zero = if self.zero.is_some() { "CLEAR" } else { "ZERO" };
                 vec![
@@ -812,7 +950,7 @@ impl Ui {
         };
         match self.page {
             // The status page, above the buttons.
-            Page::Home => screen::draw(canvas, WIDTH, HOME_UPPER_ROW.y - MARGIN, status),
+            Page::Home => screen::draw(canvas, WIDTH, HOME_TOP_ROW.y - MARGIN, status),
             Page::Power => title(canvas, "POWER"),
             Page::ConfirmRestart => {
                 title(canvas, "RESTART?");
@@ -832,6 +970,7 @@ impl Ui {
             Page::Camera => self.render_camera(canvas),
             Page::Console => self.render_console(canvas),
             Page::Level => self.render_level(canvas),
+            Page::Devices => self.render_devices(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -974,6 +1113,30 @@ impl Ui {
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 124, TEXT_SMALL, "raised side.", MUTED);
     }
 
+    fn render_devices(&self, canvas: &mut Canvas) {
+        title(canvas, "DEVICES");
+        let proximity = match self.devices.proximity {
+            Some((raw, near)) => format!("{} ({raw})", if near { "NEAR" } else { "far" }),
+            None => "reading...".to_string(),
+        };
+        let key = self.last_key.unwrap_or("press one");
+        let volume = format!("{} of {VOLUME_STEPS} (volume keys)", self.volume);
+        let card = self.devices.card.text();
+        let lines = [
+            ("PROXIMITY", proximity.as_str()),
+            ("HEADSET", devices::headset_text(self.devices.headset)),
+            ("MICROSD", card.as_str()),
+            ("LAST KEY", key),
+            ("VOLUME", volume.as_str()),
+        ];
+        for (index, (label, value)) in lines.into_iter().enumerate() {
+            let y = DEVICES_TOP + index as u32 * DEVICES_LINE;
+            canvas.draw_text(MARGIN, y, TEXT_SMALL, label, MUTED);
+            let scale = if value.len() as u32 * CHAR_WIDTH * TEXT_MEDIUM <= WIDTH - 2 * MARGIN { TEXT_MEDIUM } else { TEXT_SMALL };
+            canvas.draw_text(MARGIN, y + 26, scale, &fit(value, WIDTH - 2 * MARGIN, scale), FOREGROUND);
+        }
+    }
+
     fn render_keyboard_top(&self, canvas: &mut Canvas) {
         title(canvas, "PASSPHRASE");
         let name = self.target.as_deref().map(wifi::display_ssid).unwrap_or_default();
@@ -1098,11 +1261,98 @@ mod tests {
     #[test]
     fn a_button_acts_on_release_over_it() {
         let mut ui = Ui::default();
-        // WI-FI, the first button of the upper row.
-        ui.touch(Some((100, (HOME_UPPER_ROW.y + 30) as i32)));
+        // WI-FI, the first button of the top row.
+        ui.touch(Some((100, (HOME_TOP_ROW.y + 30) as i32)));
         assert_eq!(ui.page, Page::Home);
         assert!(matches!(ui.touch(None), Some(Request::Scan)));
         assert_eq!(ui.page, Page::Networks);
+    }
+
+    #[test]
+    fn the_devices_page_reads_only_while_it_shows() {
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenDevices), Some(Request::Devices(true))));
+        assert_eq!(ui.page, Page::Devices);
+        assert!(matches!(tap_button(&mut ui, Press::Home), Some(Request::Devices(false))));
+        // The home key leaves it the same way.
+        tap_button(&mut ui, Press::OpenDevices);
+        assert!(matches!(ui.key(172), Some(Request::Devices(false))));
+        assert_eq!(ui.page, Page::Home);
+        assert_eq!(ui.last_key, Some("HOME"));
+    }
+
+    #[test]
+    fn volume_keys_set_the_volume_within_its_range() {
+        let mut ui = Ui::default();
+        for _ in 0..20 {
+            assert!(ui.key(115).is_none());
+        }
+        assert_eq!(ui.volume, VOLUME_STEPS);
+        for _ in 0..20 {
+            ui.key(114);
+        }
+        assert_eq!(ui.volume, 0);
+        assert_eq!(ui.last_key, Some("VOLUME DOWN"));
+    }
+
+    #[test]
+    fn sound_goes_to_the_headset_when_one_is_in() {
+        let mut ui = Ui { page: Page::Devices, ..Ui::default() };
+        let Some(Request::Hardware(devices::Command::Play { output, volume, .. })) = tap_button(&mut ui, Press::Chime) else {
+            panic!()
+        };
+        assert_eq!((output, volume), (Output::Speaker, START_VOLUME));
+        ui.set_devices(Snapshot { headset: Some(2), ..Snapshot::default() });
+        let Some(Request::Echo { headset_microphone, output, .. }) = tap_button(&mut ui, Press::Echo) else { panic!() };
+        // That headset has no microphone.
+        assert!(!headset_microphone);
+        assert_eq!(output, Output::Headset);
+    }
+
+    #[test]
+    fn torch_steps_through_both_lights() {
+        use devices::Command::Torch as T;
+        let mut ui = Ui { page: Page::Devices, ..Ui::default() };
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            let Some(Request::Hardware(command)) = tap_button(&mut ui, Press::ToggleTorch) else { panic!() };
+            steps.push(command);
+        }
+        assert_eq!(steps, [T { front: false, on: true }, T { front: true, on: true }, T { front: true, on: false }]);
+        assert_eq!(ui.torch, Torch::Off);
+    }
+
+    #[test]
+    #[ignore = "writes JPEGs of pages, to look at the layout"]
+    fn draw_pages() {
+        use crate::display::tests::j2_format;
+        let format = j2_format();
+        let mut canvas = Canvas::new(format);
+        let mut ui = Ui::default();
+        ui.set_devices(Snapshot {
+            proximity: Some((8, false)),
+            headset: Some(1),
+            card: devices::Card::Mounted { fs: "vfat", size: 31_914_983_424, free: 30_100_000_000 },
+        });
+        ui.last_key = Some("VOLUME UP");
+        let status = Status { log: (0..100).map(|n| format!("line {n}")).collect(), ..Status::default() };
+        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices")] {
+            ui.page = page;
+            ui.render(&mut canvas, &status);
+            let bytes = (format.bits_per_pixel / 8) as usize;
+            let mut data = Vec::new();
+            for y in 0..format.height as usize {
+                for x in 0..format.width as usize {
+                    let at = y * format.stride as usize + x * bytes;
+                    let pixel = u32::from_le_bytes(canvas.pixels()[at..at + 4].try_into().unwrap());
+                    for channel in [format.red, format.green, format.blue] {
+                        data.push((pixel >> channel.offset) as u8);
+                    }
+                }
+            }
+            let image = photo::Rgb { width: format.width as usize, height: format.height as usize, data };
+            std::fs::write(std::env::temp_dir().join(format!("j2-{name}.jpg")), photo::encode_jpeg(&image, 90)).unwrap();
+        }
     }
 
     #[test]
@@ -1204,7 +1454,7 @@ mod tests {
         assert_eq!(ui.press_at((4, (NETWORK_ROW_TOP + 5) as i32)), None);
 
         let ui = Ui::default();
-        for row in [HOME_UPPER_ROW, BOTTOM_ROW] {
+        for row in [HOME_TOP_ROW, HOME_UPPER_ROW, BOTTOM_ROW] {
             for index in 0..2 {
                 let left = split(row, 3, index);
                 let gap = left.x + left.width + BUTTON_GAP / 2;
@@ -1339,6 +1589,7 @@ mod tests {
             Page::Camera,
             Page::Console,
             Page::Level,
+            Page::Devices,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -1368,7 +1619,7 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices] {
             ui.page = page;
             for console_keys in [true, false] {
                 ui.console_keys = console_keys;

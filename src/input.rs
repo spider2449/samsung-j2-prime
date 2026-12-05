@@ -20,7 +20,7 @@ const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 /// The touch screen reports 2 slots; a few more cost nothing.
 const MAX_SLOTS: usize = 10;
-const KEY_POWER: u16 = 116;
+pub const KEY_POWER: u16 = 116;
 const KEY_RELEASED: i32 = 0;
 const KEY_PRESSED: i32 = 1;
 
@@ -101,6 +101,16 @@ impl Touch {
         if let Some(slot) = self.slots.get_mut(self.current) {
             change(slot);
         }
+    }
+}
+
+/// Decodes any key event as its code and whether it was pressed. Auto-repeat and
+/// other event types are `None`.
+pub fn key_event(raw: &[u8; EVENT_LEN]) -> Option<(u16, bool)> {
+    match decode(raw) {
+        (EV_KEY, code, KEY_PRESSED) => Some((code, true)),
+        (EV_KEY, code, KEY_RELEASED) => Some((code, false)),
+        _ => None,
     }
 }
 
@@ -226,6 +236,14 @@ mod tests {
         assert_eq!(parse_event(&raw(1, 116, 2)), None);
         assert_eq!(parse_event(&raw(1, 114, 1)), None);
         assert_eq!(parse_event(&raw(0, 0, 0)), None);
+    }
+
+    #[test]
+    fn decodes_any_key() {
+        assert_eq!(key_event(&raw(1, 115, 1)), Some((115, true)));
+        assert_eq!(key_event(&raw(1, 115, 0)), Some((115, false)));
+        assert_eq!(key_event(&raw(1, 115, 2)), None);
+        assert_eq!(key_event(&raw(3, 0x35, 1)), None);
     }
 
     #[test]

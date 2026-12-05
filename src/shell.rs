@@ -43,6 +43,7 @@ const HELP: &str = "commands:
   web password          say whether the web cameras have a password
   web password NEW|off  set the password for the web cameras (10 to 64
                         printable characters, no spaces), or turn them off
+  {DEVICES}
   ui tap X Y            act as if the screen were touched at X Y
   ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
   reboot [TARGET]       restart; TARGET download or recovery
@@ -87,6 +88,8 @@ pub trait Platform {
     /// Sets the web password for the cameras, removes it with `Some("off")`, or
     /// with `None` says whether one is set. Never shows the password.
     fn web_password(&self, password: Option<&str>) -> io::Result<String>;
+    /// Runs a hardware command: the vibrator, torch, sensors, sound or SD card.
+    fn hardware(&self, command: crate::devices::Command) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -106,7 +109,7 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
     let (command, rest) = line.split_once(' ').map_or((line, ""), |(c, r)| (c, r.trim()));
     match (command, rest) {
         ("", _) => Ok(()),
-        ("help", _) => write!(out, "{HELP}"),
+        ("help", _) => write!(out, "{}", HELP.replace("{DEVICES}", crate::devices::USAGE)),
         ("info", _) => write!(out, "{}", crate::probe::report()),
         ("ls", path) => list(if path.is_empty() { "/" } else { path }, out),
         ("cat", path) if !path.is_empty() => match fs::read(path) {
@@ -214,6 +217,13 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
             ["password", password] => report(out, platform.web_password(Some(password))),
             _ => writeln!(out, "usage: web password [NEW|off]"),
         },
+        (name, args) if crate::devices::parse_command(name, args).is_some() => {
+            match crate::devices::parse_command(name, args) {
+                Some(Ok(command)) => report(out, platform.hardware(command)),
+                Some(Err(usage)) => writeln!(out, "{usage}"),
+                None => Ok(()),
+            }
+        }
         ("reboot", "") => writeln!(out, "reboot failed: {}", platform.reboot(None)),
         ("reboot", target @ ("download" | "recovery")) => {
             writeln!(out, "reboot failed: {}", platform.reboot(Some(target)))
@@ -356,9 +366,24 @@ mod tests {
         fn camera_mclk(&self, camera: &str) -> io::Result<String> {
             Ok(format!("mclk {camera}"))
         }
+        fn hardware(&self, command: crate::devices::Command) -> io::Result<String> {
+            Ok(format!("hardware {command:?}"))
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
+    }
+
+    #[test]
+    fn hardware_commands_reach_the_platform() {
+        let fake = Fake::default();
+        assert!(session("vibrate 200
+", &fake).contains("hardware Vibrate(200)"));
+        assert!(session("torch maybe
+", &fake).contains("usage: torch [front] on|off"));
+        assert!(session("help
+", &fake).contains("sdcard"));
     }
 
     #[test]

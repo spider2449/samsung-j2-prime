@@ -806,6 +806,64 @@ the chip and waits 20 ms each time. Readings keep the screen on, as live video
 does. Read on the phone propped on a desk, with `enable` on: `-24,439,247`, varying
 by 1 or 2 counts (0.2 degree).
 
+## Devices page
+
+The DEVICES page (home, middle row) and console commands drive the small parts and
+the sound hardware; `src/devices.rs` and `src/audio.rs`, not from the A32's code.
+The page shows the proximity reading, the headset jack, the microSD card, the last
+key and the volume, with VIBRATE, TORCH, CHIME (on the headset when one is in, else
+the speaker), EARPIECE (a chime on the receiver) and RECORD (3 s from the
+microphone, then played back). Console: `vibrate MS`, `torch [front] on|off`,
+`proximity`, `sound [OUTPUT [VOLUME [FILE.wav]]]`, `record SECONDS NEW_FILE
+[headset]`, `sdcard`.
+
+Each was checked on the phone: from the console, and on the page by the user
+(keys, proximity, earpiece, both LEDs, headset sound, microphone and button,
+volume).
+
+| Part | How |
+|---|---|
+| Vibrator | Writes milliseconds to `/sys/class/timed_output/vibrator/enable` |
+| Torch | Samsung's `/sys/class/camera/flash/rear_flash` (1003 on, as Android's torch writes) and `front_flash` (1 on; 1003 is refused); 0 turns each off. Turning one on turns the other off. Writing 0 to the LED class's `brightness` does NOT turn an LED off: `S2MU005_TORCH_LED` is the front LED and stayed lit that way |
+| Proximity | `enable` 1 on the `proximity_sensor` input device while the page shows, then `/sys/class/sensors/proximity_sensor/raw_data`; near from `thresh_high` (110; `thresh_low` 80). Read 1 to 8 with nothing near |
+| Keys | `mtk-kpd` (power, volume down, home 102) and `gpio_keys` (volume up, home 172), plus `ACCDET` for the headset's button. Volume keys set the volume (0 to 10, 4 at start); home goes to the home page and wakes the screen. Each key is logged |
+| Headset jack | `/sys/class/switch/h2w/state`: 0 none, 1 with a microphone, 2 without |
+| microSD | A thread watches `/sys/block/mmcblk1`, mounts the first partition (or the whole card) on `/mnt/sdcard` as vfat (`utf8,flush`), else exFAT, sdfat or ext4, binds it to `/mnt/sdcard` in Alpine, and detaches both when the card goes. The 32 GB SanDisk mounted as vfat at boot |
+
+### Sound
+
+The init uses ALSA's kernel interface directly (no alsa-lib): mixer controls by
+name through `SNDRV_CTL_IOCTL_ELEM_WRITE`, and PCM through `HW_PARAMS`,
+`WRITEI_FRAMES`/`READI_FRAMES` and `DRAIN`, with request numbers and structure
+sizes of the 32-bit ARM kernel checked in unit tests. Device nodes in `/dev/snd`
+are made for each use and removed after, under names of their own.
+
+- Playback: PCM 8 (`I2S0DL1_PLayback`, as stock Android), 48 kHz, stereo, S16_LE,
+  periods of 1024 frames in a 4096-frame buffer. Android plays S32_LE, but 16-bit
+  samples shifted into the top of 32-bit ones came out wrapped around: the
+  microphone heard mostly harmonics (5940 Hz for a 660 Hz note), as loud at
+  volume 1 as at 10, and the user heard no change with the volume.
+- Capture: PCM 1, 48 kHz stereo S16_LE in a 16 KiB buffer, read calls only: the
+  A32's driver panicked the kernel with a capture buffer over 32 KiB or a mapped
+  one. The microphone is the left channel.
+- Routes, from the Android capture: speaker `Speaker_Amp_Switch`, earpiece
+  `Voice_Amp_Switch`, headset `Audio_Amp_L_Switch` and `Audio_Amp_R_Switch`.
+  Microphone: `Audio_MicSource1_Setting` ADC1, `Audio_Preamp1_Switch` IN_ADC1,
+  `Audio_ADC_1_Sel` Preamp, PGA 18 dB, `Audio_ADC_1_Switch` On. Headset
+  microphone: source ADC2, both preamps IN_ADC2, both ADCs on, PGA 24 dB.
+- An amplifier switched on before playback runs stays silent, so it is switched on
+  after the first write. Switching it on also sets its gain back to the driver's,
+  so the gain is set again after it.
+- Volume: the hardware gains stay at Android's (speaker 14 dB, headset and
+  earpiece 0 dB), because their steps span only 9 dB, too little to hear between
+  volumes. The volume scales the samples instead, 3 dB a step, 27 dB from 10 to 1;
+  0 mutes.
+
+Checked on the phone through the microphone: the chime at volume 10 is heard as
+its own notes (660, 880, 1320 Hz) at -39 to -53 dB, at volume 1 about 25 dB lower,
+against -60 dB of quiet. `record 3` of the room: peak -6 dB. Earpiece, headset
+output, headset microphone and its button were checked by ear and hand.
+
 ## Hardware not yet used
 
 Found on 2026-11-29 from the running init, read-only (`/sys`, `/proc`, the device
@@ -818,15 +876,15 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | Rear camera, Sony IMX219, 8 MP | `kd_camera_hw` (242), I2C 0-0034, autofocus `MAINAF` at 0-0018 | Sensor list in `libcameracustom.so`. Photos work, autofocus not used (see Camera) |
 | Front camera, Samsung S5K5E3YX, 5 MP | `kd_camera_hw_bus2` (241), I2C 0-0020 | `/sys/class/camera/front/front_camfw`. Photos work (see Camera) |
 | ISP, sensor interface, MIPI | `camera-isp` (244), ION (10:62), M4U, `MTK_SMI` (245) | Device tree `ispsys`: 0x15004000+0x9000, 0x1500d000, 0x15000000+0x10000, 0x10215000+0x3000, 0x10211000 |
-| Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | |
-| Audio | ALSA card `mt-snd-card`, 23 PCM devices | Speaker, microphone, headset; `ACCDET` reports the jack |
+| Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | Rear and front LEDs work as torches (see Devices page); not yet used as a camera flash |
+| Audio | ALSA card `mt-snd-card`, 23 PCM devices | Speaker, earpiece, microphone, headset and its microphone and button work (see Devices page) |
 | Accelerometer, Bosch BMA254 | input `accelerometer_sensor`, I2C 22-0018 | Used by the level page (see Level) |
-| Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | No light sensor was found |
-| Vibrator | `timed_output/vibrator` (`sec_vib`) | |
-| Keys | `mtk-kpd`, `gpio_keys` | |
+| Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | Shown on the devices page. No light sensor was found |
+| Vibrator | `timed_output/vibrator` (`sec_vib`) | Works (see Devices page) |
+| Keys | `mtk-kpd`, `gpio_keys` | Volume and home work (see Devices page) |
 | GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | |
 | FM radio | `fm` driver | Uses the headset cable as its antenna |
-| microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Stock Android mounts it with vold as vfat |
+| microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Mounted on /mnt/sdcard when inserted (see Devices page) |
 | Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd`, `rild` | No SIM here |
 | GPU | `mali0` | Needs the stock blob |
 

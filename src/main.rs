@@ -5,6 +5,9 @@
 
 #[cfg(target_os = "linux")]
 mod alpine;
+// Host builds use only the pure parts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod audio;
 #[cfg(any(target_os = "linux", test))]
 mod battery;
 #[cfg(target_os = "linux")]
@@ -19,6 +22,8 @@ mod identify;
 mod dhcp;
 #[cfg(any(target_os = "linux", test))]
 mod charger;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod devices;
 // Copied from amazing-a32-os, which uses more of its drawing helpers.
 #[allow(dead_code)]
 mod display;
