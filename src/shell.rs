@@ -57,6 +57,10 @@ const HELP: &str = "commands:
                         the first fix takes a minute or more outdoors
   passcode              say whether the lock screen asks for a passcode
   passcode DIGITS|off   set the lock screen's 4-digit passcode, or turn it off
+  display               the screen's brightness and timeout
+  display brightness N  set the backlight, 4 to 255, and keep it
+  display timeout S     turn the screen off S seconds after the last touch:
+                        15, 30, 60, 120, 300 or 600
   ui tap X Y            act as if the screen were touched at X Y
   ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
   power                 how the phone takes its power
@@ -126,6 +130,9 @@ pub trait Platform {
     /// Sets the lock screen's passcode, removes it with `Some("off")`, or with
     /// `None` says whether one is set. Never shows the passcode.
     fn passcode(&self, code: Option<&str>) -> io::Result<String>;
+    /// Sets and keeps the brightness or the screen's timeout, or with neither
+    /// describes them.
+    fn display(&self, brightness: Option<u8>, timeout: Option<u32>) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -212,6 +219,18 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
         ("touch", "wake off") => report(out, platform.touch_wake(Some(false))),
         ("passcode", "") => report(out, platform.passcode(None)),
         ("passcode", code) => report(out, platform.passcode(Some(code))),
+        ("display", "") => report(out, platform.display(None, None)),
+        ("display", rest) => match rest.split_once(' ') {
+            Some(("brightness", level)) => match level.trim().parse() {
+                Ok(level) => report(out, platform.display(Some(level), None)),
+                Err(_) => writeln!(out, "usage: display brightness 4..255"),
+            },
+            Some(("timeout", seconds)) => match seconds.trim().parse() {
+                Ok(seconds) => report(out, platform.display(None, Some(seconds))),
+                Err(_) => writeln!(out, "usage: display timeout SECONDS"),
+            },
+            _ => writeln!(out, "usage: display [brightness N | timeout SECONDS]"),
+        },
         ("alpine", "") => writeln!(out, "usage: alpine LINE"),
         ("alpine", rest) => match platform.run_alpine(rest) {
             Ok(bytes) => {
@@ -455,6 +474,10 @@ mod tests {
             Ok(format!("touch wake {on:?}"))
         }
 
+        fn display(&self, brightness: Option<u8>, timeout: Option<u32>) -> io::Result<String> {
+            Ok(format!("display {brightness:?} {timeout:?}"))
+        }
+
         fn passcode(&self, code: Option<&str>) -> io::Result<String> {
             Ok(format!("passcode {code:?}"))
         }
@@ -592,6 +615,16 @@ mod tests {
         let text = session("sh ls -l /system | head\nsh\n", &Fake::default());
         assert!(text.contains("ran ls -l /system | head\n"));
         assert!(text.contains("usage: sh LINE"));
+    }
+
+    #[test]
+    fn display_sets_brightness_or_timeout() {
+        let fake = Fake::default();
+        assert!(session("display\n", &fake).contains("display None None"));
+        assert!(session("display brightness 120\n", &fake).contains("display Some(120) None"));
+        assert!(session("display timeout 300\n", &fake).contains("display None Some(300)"));
+        assert!(session("display brightness 999\n", &fake).contains("usage"));
+        assert!(session("display dim\n", &fake).contains("usage"));
     }
 
     #[test]

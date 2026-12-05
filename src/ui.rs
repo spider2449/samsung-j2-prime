@@ -5,6 +5,8 @@
 use crate::audio::{Output, VOLUME_STEPS};
 use crate::devices::{self, KeyAction, Snapshot};
 use crate::display::{Canvas, Rect, Rgb, ACCENT, BACKGROUND, FOREGROUND};
+use crate::files::{self, Entry, Kind};
+use crate::gallery;
 use crate::home::{self, App};
 use crate::level::{self, Level, Reading};
 use crate::photo;
@@ -82,7 +84,9 @@ const WIDGET: Rect = Rect { x: 24, y: home::STATUS_BAR + 14, width: WIDTH - 48, 
 const GRID_TOP: u32 = WIDGET.y + WIDGET.height + 36;
 const GRID_ROW: u32 = 168;
 const DOCK: Rect = Rect { x: 16, y: HEIGHT - 150, width: WIDTH - 32, height: 134 };
-const GRID_APPS: [(App, &str, Press); 5] = [
+const GRID_APPS: [(App, &str, Press); 7] = [
+    (App::Photos, "Photos", Press::OpenPhotos),
+    (App::Files, "Files", Press::OpenFiles),
     (App::Radio, "Radio", Press::OpenRadio),
     (App::Gps, "GPS", Press::OpenGps),
     (App::Level, "Level", Press::OpenLevel),
@@ -96,9 +100,10 @@ const DOCK_APPS: [(App, Press); 4] = [
     (App::Settings, Press::OpenSettings),
 ];
 /// The settings page: one group of rows, each opening a page.
-const SETTINGS_ROWS: [(App, &str, Press); 5] = [
+const SETTINGS_ROWS: [(App, &str, Press); 6] = [
     (App::Wifi, "Wi-Fi", Press::OpenNetworks),
     (App::Bluetooth, "Bluetooth", Press::OpenBluetooth),
+    (App::Display, "Display", Press::OpenDisplay),
     (App::Touch, "Touch", Press::OpenTouch),
     (App::Lock, "Passcode", Press::OpenPasscode),
     (App::Power, "Power", Press::OpenPower),
@@ -106,6 +111,57 @@ const SETTINGS_ROWS: [(App, &str, Press); 5] = [
 const SETTINGS_TOP: u32 = 150;
 const SETTINGS_ROW: u32 = 96;
 const SETTINGS_ICON: u32 = 60;
+
+/// A finger that moves further than this from where it came down drags instead of
+/// pressing.
+const TAP_SLOP: i32 = 16;
+
+/// Control Center, after the iPhone's: pulled down from the top right of any page
+/// but the lock screen, and closed by swiping up, tapping outside it, or BACK.
+const PULL_EDGE: i32 = 44;
+const PULL_DISTANCE: i32 = 90;
+/// Wi-Fi, Bluetooth, GPS and the radio as round buttons in one panel, beside two
+/// tall sliders for brightness and volume, then a row of four square buttons and a
+/// wide one.
+const CONNECTIVITY: Rect = Rect { x: 28, y: 110, width: 236, height: 236 };
+const CONTROL_ROUND: u32 = 44;
+const BRIGHTNESS_SLIDER: Rect = Rect { x: 284, y: 110, width: 108, height: 236 };
+const VOLUME_SLIDER: Rect = Rect { x: 404, y: 110, width: 108, height: 236 };
+const CONTROL_TILE_Y: u32 = 366;
+const CONTROL_TILE: u32 = 108;
+const CONTROL_TILE_X: [u32; 4] = [28, 156, 284, 404];
+const CONTROL_WIDE: Rect = Rect { x: 28, y: 494, width: 484, height: 108 };
+const CONTROL_MESSAGE_Y: u32 = 640;
+/// The lowest brightness the sliders give: the backlight is off at 0.
+pub const MIN_BRIGHTNESS: u8 = 4;
+pub const DEFAULT_BRIGHTNESS: u8 = 80;
+/// The display page: its slider, and the screen timeouts as rows to choose from.
+const DISPLAY_SLIDER: Rect = Rect { x: 16, y: 182, width: WIDTH - 32, height: 100 };
+const TIMEOUT_TOP: u32 = 360;
+const TIMEOUT_ROW: u32 = 76;
+pub const TIMEOUTS: [u32; 6] = [15, 30, 60, 120, 300, 600];
+pub const DEFAULT_TIMEOUT: u32 = 60;
+
+/// The photos page: a grid of square thumbnails, four to a row, under a header that
+/// covers the rows scrolled past.
+const PHOTOS_TOP: u32 = 130;
+const PHOTO_STEP: u32 = gallery::THUMB as u32 + 2;
+/// The viewer: a swipe this far sideways shows the next or previous photo.
+const PHOTO_SWIPE: i32 = 100;
+const VIEWER: Rect = Rect { x: 0, y: 124, width: WIDTH, height: 720 };
+
+/// The files page: the folder's path, then a row per entry, scrolled by dragging.
+const FILES_TOP: u32 = 150;
+const FILES_ROW: u32 = 66;
+const FILES_BOTTOM: u32 = BOTTOM_ROW.y - 10;
+const FILES_ICON: u32 = 40;
+/// Quick ways to the folders most used, along the bottom.
+const PLACES: [(&str, &str); 4] = [("ROOT", "/"), ("DATA", "/data/j2"), ("CARD", "/mnt/sdcard"), ("PHOTOS", gallery::DIR)];
+/// The file viewer: lines of small text, scrolled by dragging.
+const VIEW_TOP: u32 = 116;
+const VIEW_LINE: u32 = 20;
+const VIEW_BOTTOM: u32 = BOTTOM_ROW.y - 10;
+pub const VIEW_COLUMNS: usize = ((WIDTH - 2 * 12) / (CHAR_WIDTH * TEXT_SMALL)) as usize;
 
 /// An icon on the home screen: what it opens, its name if shown, where a finger
 /// presses it, and where it is drawn.
@@ -184,6 +240,8 @@ const TERMINAL_KEY_HEIGHT: u32 = 48;
 const TERMINAL_KEYS_TOP: u32 = HEIGHT - 6 * TERMINAL_KEY_HEIGHT;
 /// Right of the title "CONSOLE", which ends at x 228.
 const CONSOLE_BAR: Rect = Rect { x: 294, y: 14, width: WIDTH - MARGIN - 294, height: 60 };
+/// Right of the title "CAMERA", which ends at x 198: the flash.
+const CAMERA_BAR: Rect = Rect { x: 300, y: 14, width: WIDTH - MARGIN - 300, height: 60 };
 
 // Laid out like a phone keyboard, as in amazing-a32-os 08defcb: digits on top, then
 // three rows of letters, the last between SHIFT and DEL. The symbol layer holds every
@@ -202,8 +260,25 @@ pub enum Request {
     Forget,
     /// Turns the BLE scan on or off, and keeps that choice.
     Bluetooth(bool),
-    /// Takes a photo with the named camera, "rear" or "front".
-    Photo(&'static str),
+    /// Takes a photo with the named camera, "rear" or "front", lit by its LED if
+    /// `flash`, and keeps it in Photos.
+    Photo { camera: &'static str, flash: bool },
+    /// Sets the backlight's level and the screen's timeout in seconds, at once, and
+    /// keeps them if `save`: a slider sends many while it moves, and saves on lifting.
+    Display { brightness: u8, timeout: u32, save: bool },
+    /// Turns the screen off, which locks the phone.
+    ScreenOff,
+    /// Lists the photos kept, with their thumbnails.
+    Gallery,
+    /// Loads a kept photo's preview for the viewer.
+    ShowPhoto(String),
+    DeletePhoto(String),
+    /// Lists a folder for the files page.
+    ListFolder(String),
+    /// Reads the start of a file for the viewer.
+    ReadFile(String),
+    /// Deletes a file or an empty folder, then lists its folder again.
+    DeleteFile(String),
     /// Shows live video from the named camera on the camera page, in place of
     /// any live video already shown.
     Live(&'static str),
@@ -277,6 +352,31 @@ enum Page {
     Passcode,
     /// Settings: set, change or turn off the passcode.
     PasscodeSettings,
+    /// Control Center, over the page it was pulled down on.
+    Control,
+    /// Settings: brightness and the screen's timeout.
+    Display,
+    Photos,
+    PhotoView,
+    ConfirmDeletePhoto,
+    Files,
+    FileView,
+    ConfirmDeleteFile,
+}
+
+/// What a finger moving on a slider sets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Slider {
+    Brightness,
+    Volume,
+}
+
+/// A list that a finger drags: the photo grid, the files, or a file's lines.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Scroll {
+    Photos,
+    Files,
+    File,
 }
 
 /// What the passcode page asks for.
@@ -370,6 +470,43 @@ enum Press {
     /// Sets a passcode, or changes the one set.
     SetPasscode,
     PasscodeOff,
+    OpenDisplay,
+    /// Sets the screen's timeout, in seconds.
+    Timeout(u32),
+    /// The camera page's flash, on or off for the next photos.
+    ToggleFlash,
+    OpenPhotos,
+    /// Opens a photo in the viewer, by its place in the grid.
+    OpenPhoto(usize),
+    /// The next, older photo (true) or the newer one.
+    PhotoStep(bool),
+    ClosePhoto,
+    AskDeletePhoto,
+    DeletePhoto,
+    CancelDeletePhoto,
+    OpenFiles,
+    /// Opens an entry of the folder shown, by its place in the list.
+    OpenEntry(usize),
+    FolderUp,
+    /// Opens one of PLACES.
+    Place(usize),
+    CloseFile,
+    AskDeleteFile,
+    DeleteFile,
+    CancelDeleteFile,
+    /// Control Center's buttons. Those that open a page close it first.
+    CloseControl,
+    ControlWifi,
+    ControlBluetooth,
+    ControlGps,
+    ControlRadio,
+    ControlTorch,
+    ControlCamera,
+    ControlPhotos,
+    ControlLock,
+    ControlSettings,
+    /// Covers an area where a finger presses nothing, such as a panel's background.
+    Nothing,
 }
 
 struct Button {
@@ -414,13 +551,21 @@ fn opener(page: Page) -> Option<Press> {
         Page::Settings => Press::OpenSettings,
         Page::Status => Press::OpenStatus,
         Page::PasscodeSettings => Press::OpenPasscode,
+        Page::Display => Press::OpenDisplay,
+        Page::Photos => Press::OpenPhotos,
+        Page::Files => Press::OpenFiles,
         Page::Home
         | Page::ConfirmRestart
         | Page::ConfirmPowerOff
         | Page::ConfirmForget
         | Page::Keyboard
         | Page::Lock
-        | Page::Passcode => return None,
+        | Page::Passcode
+        | Page::Control
+        | Page::PhotoView
+        | Page::ConfirmDeletePhoto
+        | Page::FileView
+        | Page::ConfirmDeleteFile => return None,
     })
 }
 
@@ -484,8 +629,45 @@ pub struct Ui {
     /// What the passcode page asks for, and the digits entered on it so far.
     passcode_step: PasscodeStep,
     entered: String,
-    /// Where a finger came down on the lock screen, to swipe up from.
+    /// Where a finger came down on the lock screen, Control Center or the photo
+    /// viewer, to swipe from.
     swipe_from: Option<(i32, i32)>,
+    /// Where the finger came down, and whether it has moved past TAP_SLOP since.
+    down_at: (i32, i32),
+    moved: bool,
+    /// Where a finger came down at the top right, to pull Control Center from.
+    pull_from: Option<(i32, i32)>,
+    /// The page under Control Center.
+    control_under: Page,
+    /// The slider under the finger, if any.
+    slider: Option<Slider>,
+    /// The list under the finger, with the scroll it had when the finger came down.
+    scroll_drag: Option<(Scroll, u32)>,
+    /// The backlight's level and the screen's timeout in seconds, as last set.
+    brightness: u8,
+    timeout: u32,
+    /// Whether the BLE scan is on, from the latest status.
+    bluetooth_on: bool,
+    /// Whether the camera page's photos use the flash.
+    flash: bool,
+    /// The photos page: the names newest first, their thumbnails once loaded, how
+    /// far the grid is scrolled in pixels, and whether the list has arrived.
+    photos: Vec<String>,
+    thumbs: Vec<Option<photo::Rgb>>,
+    photos_scroll: u32,
+    photos_loaded: bool,
+    /// The viewer: which photo, and its preview once loaded.
+    viewing: usize,
+    preview: Option<photo::Rgb>,
+    /// The files page: the folder shown, its entries, and the scroll in pixels.
+    folder: String,
+    entries: Vec<Entry>,
+    files_scroll: u32,
+    /// The file viewer: the file, its lines, its size, and the scroll in pixels.
+    file_path: String,
+    file_lines: Vec<String>,
+    file_size: u64,
+    file_scroll: u32,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -535,8 +717,63 @@ impl Default for Ui {
             passcode_step: PasscodeStep::Unlock,
             entered: String::new(),
             swipe_from: None,
+            down_at: (0, 0),
+            moved: false,
+            pull_from: None,
+            control_under: Page::Home,
+            slider: None,
+            scroll_drag: None,
+            brightness: DEFAULT_BRIGHTNESS,
+            timeout: DEFAULT_TIMEOUT,
+            bluetooth_on: false,
+            flash: false,
+            photos: Vec::new(),
+            thumbs: Vec::new(),
+            photos_scroll: 0,
+            photos_loaded: false,
+            viewing: 0,
+            preview: None,
+            folder: "/".to_string(),
+            entries: Vec::new(),
+            files_scroll: 0,
+            file_path: String::new(),
+            file_lines: Vec::new(),
+            file_size: 0,
+            file_scroll: 0,
         }
     }
+}
+
+/// The slider's position, 0 to 1, for a brightness: the square root, so that the
+/// dim levels, where the eye tells steps apart, get more of the slider.
+fn brightness_fraction(level: u8) -> f32 {
+    ((f32::from(level.max(MIN_BRIGHTNESS)) - f32::from(MIN_BRIGHTNESS)) / f32::from(255 - MIN_BRIGHTNESS)).sqrt()
+}
+
+fn brightness_at(fraction: f32) -> u8 {
+    let fraction = fraction.clamp(0.0, 1.0);
+    (f32::from(MIN_BRIGHTNESS) + f32::from(255 - MIN_BRIGHTNESS) * fraction * fraction).round() as u8
+}
+
+/// `30 seconds`, `1 minute`, `10 minutes`.
+pub fn timeout_text(seconds: u32) -> String {
+    match seconds {
+        60 => "1 minute".to_string(),
+        s if s % 60 == 0 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    }
+}
+
+/// Where a thumbnail of the photo grid is, scrolled, from the top of the grid.
+fn thumb_offset(index: usize) -> (u32, u32) {
+    let (column, row) = (index as u32 % 4, index as u32 / 4);
+    (column * PHOTO_STEP, row * PHOTO_STEP)
+}
+
+/// Rows of the photo grid, files or file lines, as tall as the list is, and the
+/// height they show in: the furthest each can scroll.
+fn max_scroll(content: u32, shown: u32) -> u32 {
+    content.saturating_sub(shown)
 }
 
 /// How many lines the console shows, with or without the keyboard.
@@ -587,6 +824,172 @@ impl Ui {
 
     pub fn set_touch_wake(&mut self, on: bool) {
         self.touch_wake = on;
+    }
+
+    /// The brightness and timeout, once read from /data.
+    pub fn set_display(&mut self, brightness: u8, timeout: u32) {
+        self.brightness = brightness.max(MIN_BRIGHTNESS);
+        self.timeout = timeout;
+    }
+
+    /// What the panel shows from the latest status besides drawing it.
+    pub fn note_status(&mut self, status: &Status) {
+        self.bluetooth_on = status.bluetooth.starts_with("scanning");
+    }
+
+    /// The photos kept, newest first, with each one's thumbnail if it loaded.
+    pub fn set_gallery(&mut self, photos: Vec<(String, Option<photo::Rgb>)>) {
+        if self.page != Page::Photos {
+            return;
+        }
+        self.message = if photos.is_empty() { String::new() } else { format!("{} photos", photos.len()) };
+        (self.photos, self.thumbs) = photos.into_iter().unzip();
+        self.photos_loaded = true;
+        self.photos_scroll = self.photos_scroll.min(self.scroll_limit(Scroll::Photos));
+    }
+
+    /// A photo's preview for the viewer, unless another photo is shown by now.
+    pub fn set_preview(&mut self, name: &str, preview: Result<photo::Rgb, String>) {
+        if self.page != Page::PhotoView || self.photos.get(self.viewing).map(String::as_str) != Some(name) {
+            return;
+        }
+        match preview {
+            Ok(image) => {
+                self.preview = Some(image);
+                self.message.clear();
+            }
+            Err(err) => self.message = format!("Not shown: {err}"),
+        }
+    }
+
+    /// A folder's entries, unless another folder is shown by now.
+    pub fn set_folder(&mut self, folder: &str, entries: Result<Vec<Entry>, String>) {
+        if folder != self.folder {
+            return;
+        }
+        match entries {
+            Ok(entries) => {
+                if self.page == Page::Files && self.message.ends_with("...") {
+                    self.message.clear();
+                }
+                self.entries = entries;
+            }
+            Err(err) => {
+                self.entries.clear();
+                self.message = format!("Not opened: {err}");
+            }
+        }
+        self.files_scroll = self.files_scroll.min(self.scroll_limit(Scroll::Files));
+    }
+
+    /// A file's lines and size, unless another file is shown by now.
+    pub fn set_file(&mut self, path: &str, text: Result<(Vec<String>, u64), String>) {
+        if path != self.file_path || self.page != Page::FileView {
+            return;
+        }
+        match text {
+            Ok((lines, size)) => {
+                self.message.clear();
+                self.file_lines = lines;
+                self.file_size = size;
+            }
+            Err(err) => self.message = format!("Not read: {err}"),
+        }
+    }
+
+    /// How tall a list's content is, and how much of it shows.
+    fn scroll_limit(&self, scroll: Scroll) -> u32 {
+        match scroll {
+            Scroll::Photos => {
+                let rows = (self.photos.len() as u32).div_ceil(4);
+                max_scroll(rows * PHOTO_STEP, HEIGHT - PHOTOS_TOP)
+            }
+            Scroll::Files => max_scroll(self.file_rows() as u32 * FILES_ROW, FILES_BOTTOM - FILES_TOP),
+            Scroll::File => max_scroll(self.file_lines.len() as u32 * VIEW_LINE + VIEW_LINE, VIEW_BOTTOM - VIEW_TOP),
+        }
+    }
+
+    fn scroll_value(&mut self, scroll: Scroll) -> &mut u32 {
+        match scroll {
+            Scroll::Photos => &mut self.photos_scroll,
+            Scroll::Files => &mut self.files_scroll,
+            Scroll::File => &mut self.file_scroll,
+        }
+    }
+
+    /// The list a finger at this position drags, on the page shown.
+    fn scroll_at(&self, (_, y): (i32, i32)) -> Option<Scroll> {
+        let within = |top: u32, bottom: u32| y >= top as i32 && y < bottom as i32;
+        match self.page {
+            Page::Photos if within(PHOTOS_TOP, HEIGHT) => Some(Scroll::Photos),
+            Page::Files if within(FILES_TOP, FILES_BOTTOM) => Some(Scroll::Files),
+            Page::FileView if within(VIEW_TOP - 10, VIEW_BOTTOM) => Some(Scroll::File),
+            _ => None,
+        }
+    }
+
+    /// Rows on the files page: `..` first, unless at the root.
+    fn file_rows(&self) -> usize {
+        self.entries.len() + usize::from(files::parent(&self.folder).is_some())
+    }
+
+    /// The slider a finger at this position moves, on the page shown.
+    fn slider_at(&self, (x, y): (i32, i32)) -> Option<Slider> {
+        match self.page {
+            Page::Control if BRIGHTNESS_SLIDER.contains(x, y) => Some(Slider::Brightness),
+            Page::Control if VOLUME_SLIDER.contains(x, y) => Some(Slider::Volume),
+            Page::Display if DISPLAY_SLIDER.contains(x, y) => Some(Slider::Brightness),
+            _ => None,
+        }
+    }
+
+    /// Moves a slider to the finger. Brightness is set at once, but kept only when
+    /// the finger lifts.
+    fn slide(&mut self, slider: Slider, (x, y): (i32, i32)) -> Option<Request> {
+        let fraction = if self.page == Page::Control {
+            let area = if slider == Slider::Brightness { BRIGHTNESS_SLIDER } else { VOLUME_SLIDER };
+            (area.y + area.height) as f32 - y as f32
+        } else {
+            x as f32 - (DISPLAY_SLIDER.x + 40) as f32
+        };
+        let length = if self.page == Page::Control { BRIGHTNESS_SLIDER.height } else { DISPLAY_SLIDER.width - 80 };
+        let fraction = fraction / length as f32;
+        match slider {
+            Slider::Brightness => {
+                let level = brightness_at(fraction);
+                if level == self.brightness {
+                    return None;
+                }
+                self.brightness = level;
+                Some(Request::Display { brightness: level, timeout: self.timeout, save: false })
+            }
+            Slider::Volume => {
+                let volume = (fraction.clamp(0.0, 1.0) * f32::from(VOLUME_STEPS)).round() as u8;
+                if volume == self.volume {
+                    return None;
+                }
+                self.volume = volume;
+                self.radio.frequency.map(|_| Request::Radio(crate::fm::Command::Volume(volume)))
+            }
+        }
+    }
+
+    /// Shows a folder on the files page, once listed.
+    fn open_folder(&mut self, folder: String) -> Option<Request> {
+        self.folder = folder.clone();
+        self.entries.clear();
+        self.files_scroll = 0;
+        self.page = Page::Files;
+        self.message = "Loading...".to_string();
+        Some(Request::ListFolder(folder))
+    }
+
+    /// Opens Control Center over the page shown.
+    fn open_control(&mut self) {
+        self.control_under = self.page;
+        self.page = Page::Control;
+        self.pressed = None;
+        self.message.clear();
     }
 
     /// The passcode, once read or set. Never shown or logged.
@@ -696,6 +1099,14 @@ impl Ui {
                 }
                 KeyAction::Home | KeyAction::Back | KeyAction::Recent => return None,
                 _ => {}
+            }
+        }
+        // HOME and RECENT close Control Center first, then act on the page under it.
+        if self.page == Page::Control && matches!(devices::key_action(code), KeyAction::Home | KeyAction::Recent) {
+            self.page = self.control_under;
+            self.slider = None;
+            if self.page == Page::Home {
+                return None;
             }
         }
         match devices::key_action(code) {
@@ -809,6 +1220,9 @@ impl Ui {
     /// Back to the home page, without anything typed. Used when the screen turns off,
     /// so that a passphrase does not stay on the panel.
     pub fn reset(&mut self) {
+        if self.page == Page::Control {
+            self.page = self.control_under;
+        }
         if !self.locked() {
             // These pages hold nothing typed, and their hardware keeps running, so
             // opening the lock screen returns to them.
@@ -823,11 +1237,20 @@ impl Ui {
         self.passcode_step = PasscodeStep::Unlock;
         self.entered.clear();
         self.swipe_from = None;
+        self.pull_from = None;
+        self.slider = None;
+        self.scroll_drag = None;
         self.pressed = None;
         self.finger_down = false;
         self.message.clear();
-        // A photo should not wait on a dark screen for the next person to wake it.
+        // A photo should not wait on a dark screen for the next person to wake it,
+        // and the gallery's images are loaded again when it opens.
         self.photo = None;
+        self.preview = None;
+        self.thumbs.clear();
+        self.photos.clear();
+        self.photos_loaded = false;
+        self.file_lines.clear();
         self.live = None;
         self.reading = None;
         self.clear_typed();
@@ -856,11 +1279,26 @@ impl Ui {
     pub fn touch(&mut self, position: Option<(i32, i32)>) -> Option<Request> {
         match position {
             Some(position) => {
+                let mut request = None;
                 if !self.finger_down {
                     self.finger_down = true;
+                    self.down_at = position;
+                    self.moved = false;
                     self.pressed = self.press_at(position);
-                    if self.page == Page::Lock {
+                    if matches!(self.page, Page::Lock | Page::Control | Page::PhotoView) {
                         self.swipe_from = Some(position);
+                    }
+                    if !self.locked() && self.page != Page::Control && position.1 < PULL_EDGE && position.0 >= (WIDTH / 2) as i32 {
+                        self.pull_from = Some(position);
+                    }
+                    if let Some(slider) = self.slider_at(position) {
+                        self.slider = Some(slider);
+                        self.pressed = None;
+                        request = self.slide(slider, position);
+                    }
+                    if let Some(scroll) = self.scroll_at(position) {
+                        let from = *self.scroll_value(scroll);
+                        self.scroll_drag = Some((scroll, from));
                     }
                     // On the console's text, a finger drags the view instead.
                     let text_bottom = if self.console_keys { TERMINAL_KEYS_TOP } else { HEIGHT };
@@ -878,17 +1316,60 @@ impl Ui {
                     let wanted = scroll as i64 + i64::from(lines);
                     self.console_scroll = wanted.clamp(0, self.max_scroll() as i64) as usize;
                 }
+                let (dx, dy) = (position.0 - self.down_at.0, position.1 - self.down_at.1);
+                if dx.abs() > TAP_SLOP || dy.abs() > TAP_SLOP {
+                    self.moved = true;
+                }
                 self.position = position;
-                None
+                if let Some(slider) = self.slider {
+                    return request.or_else(|| self.slide(slider, position));
+                }
+                // A list follows the finger once it moves, and nothing is pressed.
+                if let Some((scroll, from)) = self.scroll_drag.filter(|_| self.moved) {
+                    self.pressed = None;
+                    let limit = self.scroll_limit(scroll);
+                    *self.scroll_value(scroll) = (i64::from(from) - i64::from(dy)).clamp(0, i64::from(limit)) as u32;
+                }
+                request
             }
             None => {
                 self.finger_down = false;
                 self.drag = None;
-                if let Some((_, from)) = self.swipe_from.take() {
-                    if self.page == Page::Lock && from - self.position.1 >= UNLOCK_SWIPE {
-                        self.swipe_up();
-                    }
+                self.scroll_drag = None;
+                let (from_x, from_y) = self.down_at;
+                let (dx, dy) = (self.position.0 - from_x, self.position.1 - from_y);
+                // A slider's drag is not a swipe; brightness is kept on lifting.
+                if let Some(slider) = self.slider.take() {
+                    self.swipe_from = None;
+                    self.pull_from = None;
+                    self.pressed = None;
+                    return (slider == Slider::Brightness)
+                        .then(|| Request::Display { brightness: self.brightness, timeout: self.timeout, save: true });
+                }
+                if self.pull_from.take().is_some() && dy >= PULL_DISTANCE {
+                    self.swipe_from = None;
+                    self.open_control();
                     return None;
+                }
+                if self.swipe_from.take().is_some() {
+                    match self.page {
+                        Page::Lock => {
+                            if -dy >= UNLOCK_SWIPE {
+                                self.swipe_up();
+                            }
+                            return None;
+                        }
+                        Page::Control if -dy >= UNLOCK_SWIPE => {
+                            self.pressed = None;
+                            return self.act(Press::CloseControl);
+                        }
+                        Page::PhotoView if dx.abs() >= PHOTO_SWIPE && dx.abs() > dy.abs() => {
+                            self.pressed = None;
+                            // Swiping left shows the next, older photo, as on the iPhone.
+                            return self.act(Press::PhotoStep(dx < 0));
+                        }
+                        _ => {}
+                    }
                 }
                 let pressed = self.pressed.take()?;
                 if self.press_at(self.position) == Some(pressed) {
@@ -905,6 +1386,22 @@ impl Ui {
     }
 
     fn act(&mut self, press: Press) -> Option<Request> {
+        // Control Center's buttons that open a page close it first, so that the
+        // page under it is left as any page is.
+        let opens = match press {
+            Press::ControlWifi => Some(Press::OpenNetworks),
+            Press::ControlCamera => Some(Press::OpenCamera),
+            Press::ControlPhotos => Some(Press::OpenPhotos),
+            Press::ControlSettings => Some(Press::OpenSettings),
+            _ => None,
+        };
+        if let Some(opens) = opens {
+            self.page = self.control_under;
+            if opener(self.page) == Some(opens) {
+                return None;
+            }
+            return self.act(opens);
+        }
         // A message belongs to the page it was shown on. A slow reply can still arrive
         // later, which is how a result from another page reaches the screen.
         let page = self.page;
@@ -951,8 +1448,14 @@ impl Ui {
             Page::ConfirmRestart | Page::ConfirmPowerOff => Press::OpenPower,
             Page::ConfirmForget => Press::OpenNetworksList,
             Page::Keyboard => Press::CancelKeyboard,
+            Page::Control => Press::CloseControl,
+            Page::PhotoView => Press::ClosePhoto,
+            Page::ConfirmDeletePhoto => Press::CancelDeletePhoto,
+            Page::FileView => Press::CloseFile,
+            Page::ConfirmDeleteFile => Press::CancelDeleteFile,
+            Page::Files if files::parent(&self.folder).is_some() => Press::FolderUp,
             // These open from the settings page.
-            Page::Networks | Page::Bluetooth | Page::Touch | Page::Power => Press::OpenSettings,
+            Page::Networks | Page::Bluetooth | Page::Touch | Page::Power | Page::Display => Press::OpenSettings,
             _ => Press::Home,
         })
     }
@@ -1060,9 +1563,124 @@ impl Ui {
                 }
             }
             Press::Photo(camera) => {
-                self.message = "Taking a photo...".to_string();
-                return Some(Request::Photo(camera));
+                self.message = if self.flash { "Taking a photo with the flash..." } else { "Taking a photo..." }.to_string();
+                return Some(Request::Photo { camera, flash: self.flash });
             }
+            Press::ToggleFlash => self.flash = !self.flash,
+            Press::OpenDisplay => self.page = Page::Display,
+            Press::Timeout(seconds) => {
+                self.timeout = seconds;
+                return Some(Request::Display { brightness: self.brightness, timeout: seconds, save: true });
+            }
+            Press::OpenPhotos => {
+                self.page = Page::Photos;
+                self.photos_scroll = 0;
+                self.message = "Loading...".to_string();
+                return Some(Request::Gallery);
+            }
+            Press::OpenPhoto(index) => {
+                let name = self.photos.get(index)?.clone();
+                self.viewing = index;
+                self.preview = None;
+                self.page = Page::PhotoView;
+                self.message = "Loading...".to_string();
+                return Some(Request::ShowPhoto(name));
+            }
+            Press::PhotoStep(older) => {
+                let index = if older { self.viewing + 1 } else { self.viewing.checked_sub(1)? };
+                return self.apply(Press::OpenPhoto(index));
+            }
+            Press::ClosePhoto => {
+                self.page = Page::Photos;
+                self.preview = None;
+                // Back where the photo shows in the grid.
+                let (_, top) = thumb_offset(self.viewing);
+                let shown = HEIGHT - PHOTOS_TOP;
+                if top < self.photos_scroll || top + PHOTO_STEP > self.photos_scroll + shown {
+                    self.photos_scroll = top.saturating_sub(shown / 2).min(self.scroll_limit(Scroll::Photos));
+                }
+            }
+            Press::AskDeletePhoto => self.page = Page::ConfirmDeletePhoto,
+            Press::CancelDeletePhoto => self.page = Page::PhotoView,
+            Press::DeletePhoto => {
+                if self.viewing >= self.photos.len() {
+                    self.page = Page::Photos;
+                    return None;
+                }
+                let name = self.photos.remove(self.viewing);
+                self.thumbs.remove(self.viewing);
+                self.preview = None;
+                self.page = Page::Photos;
+                self.photos_scroll = self.photos_scroll.min(self.scroll_limit(Scroll::Photos));
+                self.message = "Deleting...".to_string();
+                return Some(Request::DeletePhoto(name));
+            }
+            Press::OpenFiles => {
+                self.page = Page::Files;
+                self.message = "Loading...".to_string();
+                return Some(Request::ListFolder(self.folder.clone()));
+            }
+            Press::OpenEntry(index) => {
+                let entry = self.entries.get(index)?.clone();
+                let path = files::join(&self.folder, &entry.name);
+                match entry.kind {
+                    Kind::Directory => return self.open_folder(path),
+                    Kind::Special => self.message = format!("{}: a device, not opened", entry.name),
+                    Kind::File | Kind::Link => {
+                        self.file_path = path.clone();
+                        self.file_lines.clear();
+                        self.file_size = entry.size;
+                        self.file_scroll = 0;
+                        self.page = Page::FileView;
+                        self.message = "Reading...".to_string();
+                        return Some(Request::ReadFile(path));
+                    }
+                }
+            }
+            Press::FolderUp => {
+                let parent = files::parent(&self.folder)?;
+                return self.open_folder(parent);
+            }
+            Press::Place(index) => return self.open_folder(PLACES.get(index)?.1.to_string()),
+            Press::CloseFile => {
+                self.page = Page::Files;
+                self.file_lines.clear();
+            }
+            Press::AskDeleteFile => self.page = Page::ConfirmDeleteFile,
+            Press::CancelDeleteFile => self.page = Page::FileView,
+            Press::DeleteFile => {
+                self.page = Page::Files;
+                self.file_lines.clear();
+                self.message = "Deleting...".to_string();
+                return Some(Request::DeleteFile(self.file_path.clone()));
+            }
+            Press::CloseControl => self.page = self.control_under,
+            Press::ControlBluetooth => {
+                self.message = if self.bluetooth_on { "Bluetooth: turning off..." } else { "Bluetooth: turning on..." }.to_string();
+                return Some(Request::Bluetooth(!self.bluetooth_on));
+            }
+            Press::ControlGps => {
+                self.message = "GPS: ...".to_string();
+                let command = if self.gps.on { crate::gps::Command::Off } else { crate::gps::Command::On };
+                return Some(Request::Gps(command));
+            }
+            Press::ControlRadio => {
+                self.message = "Radio: ...".to_string();
+                let command = if self.radio.frequency.is_some() { crate::fm::Command::Off } else { crate::fm::Command::On(None) };
+                return Some(Request::Radio(command));
+            }
+            Press::ControlTorch => {
+                let command = match self.torch {
+                    Torch::Off => devices::Command::Torch { front: false, on: true },
+                    Torch::Rear => devices::Command::Torch { front: false, on: false },
+                    Torch::Front => devices::Command::Torch { front: true, on: false },
+                };
+                self.torch = if self.torch == Torch::Off { Torch::Rear } else { Torch::Off };
+                return Some(Request::Hardware(command));
+            }
+            Press::ControlLock => return Some(Request::ScreenOff),
+            // Handled by `act`.
+            Press::ControlWifi | Press::ControlCamera | Press::ControlPhotos | Press::ControlSettings | Press::Nothing => {}
             Press::ToggleLive => {
                 if self.live.take().is_some() {
                     self.message = "Live video stopped".to_string();
@@ -1217,6 +1835,72 @@ impl Ui {
                 SETTINGS_ROWS.iter().enumerate().map(|(index, &(_, _, press))| Button::new(settings_row(index), "", press)).collect()
             }
             Page::Status | Page::Lock => Vec::new(),
+            Page::Control => control_buttons(),
+            Page::Display => TIMEOUTS
+                .iter()
+                .enumerate()
+                .map(|(index, &seconds)| Button::new(timeout_row(index), "", Press::Timeout(seconds)))
+                .collect(),
+            Page::Photos => {
+                let first = (self.photos_scroll / PHOTO_STEP) as usize * 4;
+                (first..self.photos.len())
+                    .filter_map(|index| {
+                        let (x, top) = thumb_offset(index);
+                        let y = (PHOTOS_TOP + top) as i32 - self.photos_scroll as i32;
+                        let side = gallery::THUMB as i32;
+                        // Only the part below the header presses it.
+                        let shown_top = y.max(PHOTOS_TOP as i32);
+                        (y < HEIGHT as i32 && y + side > shown_top).then(|| {
+                            let area = Rect { x, y: shown_top as u32, width: side as u32, height: (y + side - shown_top) as u32 };
+                            Button::new(area, "", Press::OpenPhoto(index))
+                        })
+                    })
+                    .collect()
+            }
+            Page::PhotoView => {
+                let mut buttons = vec![Button::new(split(BOTTOM_ROW, 3, 1), "DELETE", Press::AskDeletePhoto).danger()];
+                if self.viewing > 0 {
+                    buttons.push(Button::new(split(BOTTOM_ROW, 3, 0), "<", Press::PhotoStep(false)));
+                }
+                if self.viewing + 1 < self.photos.len() {
+                    buttons.push(Button::new(split(BOTTOM_ROW, 3, 2), ">", Press::PhotoStep(true)));
+                }
+                buttons
+            }
+            Page::ConfirmDeletePhoto => vec![
+                Button::new(CONFIRM_ACTION, "YES, DELETE", Press::DeletePhoto).danger(),
+                Button::new(BOTTOM_ROW, "CANCEL", Press::CancelDeletePhoto),
+            ],
+            Page::Files => {
+                let up = files::parent(&self.folder).is_some();
+                let mut buttons: Vec<Button> = (0..self.file_rows())
+                    .filter_map(|row| {
+                        let y = (FILES_TOP + row as u32 * FILES_ROW) as i32 - self.files_scroll as i32;
+                        let top = y.max(FILES_TOP as i32);
+                        let bottom = (y + FILES_ROW as i32).min(FILES_BOTTOM as i32);
+                        let press = match (up, row) {
+                            (true, 0) => Press::FolderUp,
+                            (true, row) => Press::OpenEntry(row - 1),
+                            (false, row) => Press::OpenEntry(row),
+                        };
+                        (bottom > top).then(|| Button::new(Rect { x: 0, y: top as u32, width: WIDTH, height: (bottom - top) as u32 }, "", press))
+                    })
+                    .collect();
+                for (index, (label, _)) in PLACES.iter().enumerate() {
+                    let mut place = Button::new(split(BOTTOM_ROW, 4, index as u32), label, Press::Place(index));
+                    place.scale = TEXT_SMALL;
+                    buttons.push(place);
+                }
+                buttons
+            }
+            Page::FileView if files::deletable(&self.file_path) => {
+                vec![Button::new(BOTTOM_ROW, "DELETE", Press::AskDeleteFile).danger()]
+            }
+            Page::FileView => Vec::new(),
+            Page::ConfirmDeleteFile => vec![
+                Button::new(CONFIRM_ACTION, "YES, DELETE", Press::DeleteFile).danger(),
+                Button::new(BOTTOM_ROW, "CANCEL", Press::CancelDeleteFile),
+            ],
             Page::Passcode => keypad_buttons(),
             Page::PasscodeSettings => {
                 if self.passcode.is_some() {
@@ -1290,11 +1974,20 @@ impl Ui {
                     live.label = "STOP".to_string();
                     live.color = DANGER;
                 }
-                vec![
+                let mut buttons = vec![
                     Button::new(split(BOTTOM_ROW, 3, 0), "REAR", Press::Photo("rear")),
                     Button::new(split(BOTTOM_ROW, 3, 1), "FRONT", Press::Photo("front")),
                     live,
-                ]
+                ];
+                // Photos only: live video has no flash.
+                if self.live.is_none() {
+                    let mut flash = Button::new(CAMERA_BAR, if self.flash { "FLASH ON" } else { "FLASH OFF" }, Press::ToggleFlash);
+                    if self.flash {
+                        flash.color = PRESSED;
+                    }
+                    buttons.push(flash);
+                }
+                buttons
             }
             Page::Power => vec![
                 Button::new(FIRST_ACTION, "RESTART", Press::AskRestart),
@@ -1527,18 +2220,55 @@ impl Ui {
             Page::Radio => self.render_radio(canvas),
             Page::Gps => self.render_gps(canvas),
             Page::Gpu => self.render_gpu(canvas),
+            Page::Control => self.render_control(canvas, status),
+            Page::Display => self.render_display(canvas, status),
+            Page::Photos => self.render_photos(canvas, status),
+            Page::PhotoView => self.render_viewer(canvas, status),
+            Page::Files => self.render_files(canvas, status),
+            Page::FileView => self.render_file(canvas),
+            Page::ConfirmDeletePhoto => {
+                title(canvas, "DELETE PHOTO?");
+                let name = self.photos.get(self.viewing).map_or_else(String::new, |name| gallery::caption(name));
+                say(canvas, &["It is removed from", "the phone for good.", name.as_str()]);
+            }
+            Page::ConfirmDeleteFile => {
+                title(canvas, "DELETE?");
+                let name = fit(files::file_name(&self.file_path), WIDTH - 2 * MARGIN, TEXT_MEDIUM);
+                say(canvas, &["It is removed from", "the phone for good.", name.as_str()]);
+            }
         }
+        // Drawn in their own way, without plain buttons.
+        let drawn = matches!(self.page, Page::Home | Page::Settings | Page::Passcode | Page::Control | Page::Display | Page::Photos);
         for button in self.buttons() {
-            if matches!(self.page, Page::Home | Page::Settings | Page::Passcode) {
+            if drawn {
                 break;
+            }
+            // The rows of the files page are drawn as a list.
+            if self.page == Page::Files && !matches!(button.press, Press::Place(_)) {
+                continue;
             }
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
             canvas.fill(button.area.inset(2), color);
             canvas.draw_text_centered(button.area, button.scale, &button.label, FOREGROUND);
         }
-        // The console has no message line: its text starts under the title.
+        // The console has no message line: its text starts under the title. Pages
+        // after the iPhone's place their own.
         if !self.message.is_empty()
-            && !matches!(self.page, Page::Home | Page::Console | Page::Settings | Page::Status | Page::Lock | Page::Passcode)
+            && !matches!(
+                self.page,
+                Page::Home
+                    | Page::Console
+                    | Page::Settings
+                    | Page::Status
+                    | Page::Lock
+                    | Page::Passcode
+                    | Page::Control
+                    | Page::Display
+                    | Page::Photos
+                    | Page::PhotoView
+                    | Page::Files
+                    | Page::FileView
+            )
         {
             let y = if self.page == Page::Keyboard { KEYBOARD_MESSAGE_Y } else { MESSAGE_Y };
             canvas.draw_text(MARGIN, y, TEXT_SMALL, &fit(&self.message, WIDTH - 2 * MARGIN, TEXT_SMALL), ACCENT);
@@ -1655,6 +2385,7 @@ impl Ui {
                 Press::OpenTouch => "No tap wake".to_string(),
                 Press::OpenPasscode if self.passcode.is_some() => "On".to_string(),
                 Press::OpenPasscode => "Off".to_string(),
+                Press::OpenDisplay => format!("{:.0}%, {}", brightness_fraction(self.brightness) * 100.0, timeout_text(self.timeout)),
                 _ => self.supply.label(),
             };
             let chevron_x = row.x + row.width - 34;
@@ -1696,10 +2427,288 @@ impl Ui {
                 canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Tap REAR or FRONT", FOREGROUND);
                 canvas.draw_text(MARGIN, 240, TEXT_MEDIUM, "to take a photo, or", FOREGROUND);
                 canvas.draw_text(MARGIN, 280, TEXT_MEDIUM, "LIVE for video.", FOREGROUND);
-                canvas.draw_text(MARGIN, 340, TEXT_SMALL, "Nothing is saved, and the", MUTED);
-                canvas.draw_text(MARGIN, 366, TEXT_SMALL, "image is cleared when the", MUTED);
-                canvas.draw_text(MARGIN, 392, TEXT_SMALL, "screen turns off.", MUTED);
+                canvas.draw_text(MARGIN, 340, TEXT_SMALL, "Photos are kept in the Photos app.", MUTED);
+                canvas.draw_text(MARGIN, 366, TEXT_SMALL, "FLASH lights the scene with the", MUTED);
+                canvas.draw_text(MARGIN, 392, TEXT_SMALL, "LED beside the camera used.", MUTED);
             }
+        }
+    }
+
+    /// Control Center over the wallpaper, darkened: round buttons for Wi-Fi,
+    /// Bluetooth, GPS and the radio, tall sliders for brightness and volume, square
+    /// buttons, and a wide one with the battery and network that opens settings.
+    fn render_control(&self, canvas: &mut Canvas, status: &Status) {
+        let shade = |y: u32| home::mix(home::wallpaper(y, HEIGHT), Rgb(0, 0, 0), 0.6);
+        for y in 0..HEIGHT {
+            canvas.fill(Rect { x: 0, y, width: WIDTH, height: 1 }, shade(y));
+        }
+        home::status_icons(canvas, WIDTH, status);
+        let panel = |canvas: &mut Canvas, area: Rect, radius: u32, amount: f32| {
+            home::rounded_box(canvas, area, radius, |y| home::mix(shade(y), home::WHITE, amount));
+        };
+        let off = 0.22;
+        panel(canvas, CONNECTIVITY, 40, 0.12);
+        for ((x, y), app, press) in control_rounds() {
+            let on = match press {
+                Press::ControlWifi => status.wifi_up,
+                Press::ControlBluetooth => self.bluetooth_on,
+                Press::ControlGps => self.gps.on,
+                _ => self.radio.frequency.is_some(),
+            };
+            let area = Rect { x: x - CONTROL_ROUND, y: y - CONTROL_ROUND, width: CONTROL_ROUND * 2, height: CONTROL_ROUND * 2 };
+            let pressed = self.pressed == Some(press);
+            let color = match (on, app) {
+                (true, App::Gps) => Rgb(52, 199, 89),
+                (true, App::Radio) => Rgb(255, 149, 0),
+                (true, _) => Rgb(0, 122, 255),
+                (false, _) => home::WHITE,
+            };
+            let darken = |color: Rgb| if pressed { home::mix(color, Rgb(0, 0, 0), 0.35) } else { color };
+            if on {
+                home::rounded_box(canvas, area, CONTROL_ROUND, |_| darken(color));
+            } else {
+                home::rounded_box(canvas, area, CONTROL_ROUND, |y| darken(home::mix(shade(y), home::WHITE, off)));
+            }
+            let size = 48;
+            home::symbol_only(canvas, app, x - size / 2, y - size / 2, size, home::WHITE);
+        }
+        // Sliders fill from the bottom, white, with their symbol at the bottom.
+        let volume = f32::from(self.volume) / f32::from(VOLUME_STEPS);
+        for (area, app, fraction) in
+            [(BRIGHTNESS_SLIDER, App::Display, brightness_fraction(self.brightness)), (VOLUME_SLIDER, App::Speaker, volume)]
+        {
+            let filled = (area.height as f32 * fraction).round() as u32;
+            let line = area.y + area.height - filled;
+            home::rounded_box(canvas, area, 30, |y| if y >= line { home::WHITE } else { home::mix(shade(y), home::WHITE, off) });
+            let size = 44;
+            let symbol = if fraction > 0.25 { Rgb(99, 99, 102) } else { home::WHITE };
+            home::symbol_only(canvas, app, area.x + (area.width - size) / 2, area.y + area.height - size - 20, size, symbol);
+        }
+        for (index, &(app, press)) in CONTROL_TILES.iter().enumerate() {
+            let area = control_tile(index);
+            let on = press == Press::ControlTorch && self.torch != Torch::Off;
+            let pressed = self.pressed == Some(press);
+            let amount = if pressed { 0.4 } else { off };
+            if on {
+                home::rounded_box(canvas, area, 28, |_| home::WHITE);
+            } else {
+                panel(canvas, area, 28, amount);
+            }
+            let size = 52;
+            let color = if on { Rgb(255, 159, 10) } else { home::WHITE };
+            home::symbol_only(canvas, app, area.x + (area.width - size) / 2, area.y + (area.height - size) / 2, size, color);
+        }
+        panel(canvas, CONTROL_WIDE, 28, if self.pressed == Some(Press::ControlSettings) { 0.4 } else { off });
+        let battery = match status.battery_percent {
+            Some(percent) if status.charging => format!("Battery {percent}%, charging"),
+            Some(percent) => format!("Battery {percent}%"),
+            None => "Battery ?".to_string(),
+        };
+        let wifi = if status.wifi_up { format!("Wi-Fi {}", status.network) } else { "Wi-Fi not connected".to_string() };
+        let room = CONTROL_WIDE.width - 2 * 28;
+        canvas.draw_text(CONTROL_WIDE.x + 28, CONTROL_WIDE.y + 26, TEXT_MEDIUM, &fit(&battery, room, TEXT_MEDIUM), home::WHITE);
+        canvas.draw_text(CONTROL_WIDE.x + 28, CONTROL_WIDE.y + 68, TEXT_SMALL, &fit(&wifi, room, TEXT_SMALL), home::GREY);
+        if !self.message.is_empty() {
+            centered_text(canvas, CONTROL_MESSAGE_Y, TEXT_SMALL, &self.message, home::WHITE);
+        }
+        centered_text(canvas, LOCK_HINT_Y, TEXT_SMALL, "Swipe up or tap outside to close", home::GREY);
+        home::rounded_box(canvas, LOCK_BAR, LOCK_BAR.height / 2, |_| home::WHITE);
+    }
+
+    /// The display settings: a brightness slider between a small and a large sun, and
+    /// the screen's timeout as a list to choose from, with a tick on the one set.
+    fn render_display(&self, canvas: &mut Canvas, status: &Status) {
+        canvas.clear(Rgb(0, 0, 0));
+        ios_header(canvas, status, "Display");
+        canvas.draw_text(36, DISPLAY_SLIDER.y - 30, TEXT_SMALL, "BRIGHTNESS", home::GREY);
+        home::rounded_box(canvas, DISPLAY_SLIDER, 20, |_| home::GROUP);
+        let (left, right) = (DISPLAY_SLIDER.x + 40, DISPLAY_SLIDER.x + DISPLAY_SLIDER.width - 40);
+        let middle = DISPLAY_SLIDER.y + DISPLAY_SLIDER.height / 2;
+        home::symbol_only(canvas, App::Display, DISPLAY_SLIDER.x + 8, middle - 12, 24, home::GREY);
+        home::symbol_only(canvas, App::Display, right + 4, middle - 16, 32, home::GREY);
+        let track = Rect { x: left + 8, y: middle - 4, width: right - left - 16, height: 8 };
+        let knob_x = track.x + (track.width as f32 * brightness_fraction(self.brightness)).round() as u32;
+        home::rounded_box(canvas, track, 4, |_| home::SEPARATOR);
+        home::rounded_box(canvas, Rect { width: knob_x - track.x, ..track }, 4, |_| Rgb(0, 122, 255));
+        let knob = Rect { x: knob_x - 20, y: middle - 20, width: 40, height: 40 };
+        home::rounded_box(canvas, knob, 20, |_| home::WHITE);
+
+        canvas.draw_text(36, TIMEOUT_TOP - 30, TEXT_SMALL, "TURN THE SCREEN OFF AFTER", home::GREY);
+        let group = Rect { height: TIMEOUTS.len() as u32 * TIMEOUT_ROW, ..timeout_row(0) };
+        home::rounded_box(canvas, group, 20, |_| home::GROUP);
+        let last = TIMEOUTS.len() - 1;
+        for (index, &seconds) in TIMEOUTS.iter().enumerate() {
+            let row = timeout_row(index);
+            if self.pressed == Some(Press::Timeout(seconds)) {
+                if index == 0 || index == last {
+                    home::rounded_box(canvas, row, 20, |_| home::GROUP_PRESSED);
+                } else {
+                    canvas.fill(row, home::GROUP_PRESSED);
+                }
+            }
+            canvas.draw_text(row.x + 24, row.y + 28, TEXT_MEDIUM, &timeout_text(seconds), home::WHITE);
+            if seconds == self.timeout {
+                home::symbol_only(canvas, App::Check, row.x + row.width - 60, row.y + 20, 36, Rgb(0, 122, 255));
+            }
+            if index != last {
+                canvas.fill(Rect { x: row.x + 24, y: row.y + row.height - 1, width: row.width - 24, height: 1 }, home::SEPARATOR);
+            }
+        }
+        let note_y = group.y + group.height + 24;
+        canvas.draw_text(36, note_y, TEXT_SMALL, "Counted from the last touch.", home::GREY);
+        canvas.draw_text(36, note_y + 26, TEXT_SMALL, "Brightness is also in Control", home::GREY);
+        canvas.draw_text(36, note_y + 52, TEXT_SMALL, "Center: pull down at the top right.", home::GREY);
+        ios_message(canvas, 116, &self.message);
+    }
+
+    /// The photos kept, as a grid of squares, newest first. The header is drawn over
+    /// the rows scrolled up under it.
+    fn render_photos(&self, canvas: &mut Canvas, status: &Status) {
+        canvas.clear(Rgb(0, 0, 0));
+        let first = (self.photos_scroll / PHOTO_STEP) as usize * 4;
+        for (index, thumb) in self.thumbs.iter().enumerate().skip(first) {
+            let (x, top) = thumb_offset(index);
+            let y = (PHOTOS_TOP + top) as i32 - self.photos_scroll as i32;
+            if y >= HEIGHT as i32 {
+                break;
+            }
+            // Whole squares above the grid are under the header anyway.
+            if y < 0 {
+                continue;
+            }
+            let side = gallery::THUMB as u32;
+            match thumb {
+                Some(image) if image.width as u32 == side && image.height as u32 == side => {
+                    canvas.draw_rgb(x, y as u32, side, side, &image.data);
+                }
+                _ => canvas.fill(Rect { x, y: y as u32, width: side, height: side }, home::GROUP),
+            }
+            if self.pressed == Some(Press::OpenPhoto(index)) {
+                for row in 0..side {
+                    if row % 2 == 0 {
+                        canvas.fill(Rect { x, y: y as u32 + row, width: side, height: 1 }, Rgb(0, 0, 0));
+                    }
+                }
+            }
+        }
+        canvas.fill(Rect { x: 0, y: 0, width: WIDTH, height: PHOTOS_TOP }, Rgb(0, 0, 0));
+        ios_header(canvas, status, "Photos");
+        if self.photos_loaded && self.photos.is_empty() {
+            centered_text(canvas, 420, TEXT_MEDIUM, "No photos yet", home::WHITE);
+            centered_text(canvas, 470, TEXT_SMALL, "Photos taken with Camera show here.", home::GREY);
+        }
+        if !self.message.is_empty() {
+            let x = WIDTH - 24 - home::text_width(&self.message, TEXT_SMALL).min(WIDTH - 48);
+            canvas.draw_text(x, 86, TEXT_SMALL, &fit(&self.message, WIDTH - 48, TEXT_SMALL), home::GREY);
+        }
+    }
+
+    /// One photo, as large as the screen allows, with its date over it.
+    fn render_viewer(&self, canvas: &mut Canvas, status: &Status) {
+        canvas.clear(Rgb(0, 0, 0));
+        home::status_bar(canvas, WIDTH, status);
+        if let Some(name) = self.photos.get(self.viewing) {
+            centered_text(canvas, 64, TEXT_MEDIUM, &gallery::caption(name), home::WHITE);
+            let count = format!("{} of {}", self.viewing + 1, self.photos.len());
+            centered_text(canvas, 98, TEXT_SMALL, &count, home::GREY);
+        }
+        match &self.preview {
+            Some(image) => {
+                let (width, height) = photo::fit_size(image.width, image.height, VIEWER.width as usize, VIEWER.height as usize);
+                let (width, height) = (width as u32, height as u32);
+                let x = VIEWER.x + VIEWER.width.saturating_sub(width) / 2;
+                let y = VIEWER.y + VIEWER.height.saturating_sub(height) / 2;
+                canvas.draw_rgb_scaled(x, y, (image.width as u32, image.height as u32), &image.data, width, height);
+            }
+            None => centered_text(canvas, VIEWER.y + VIEWER.height / 2, TEXT_MEDIUM, &self.message, home::GREY),
+        }
+        if self.preview.is_some() && !self.message.is_empty() {
+            centered_text(canvas, VIEWER.y + VIEWER.height - 30, TEXT_SMALL, &self.message, home::WHITE);
+        }
+    }
+
+    /// A folder: its path, then a row per entry with a symbol, the name and the
+    /// size, scrolled under the header.
+    fn render_files(&self, canvas: &mut Canvas, status: &Status) {
+        canvas.clear(Rgb(0, 0, 0));
+        let up = files::parent(&self.folder).is_some();
+        for row in 0..self.file_rows() {
+            let y = (FILES_TOP + row as u32 * FILES_ROW) as i32 - self.files_scroll as i32;
+            if y >= FILES_BOTTOM as i32 {
+                break;
+            }
+            if y + (FILES_ROW as i32) < FILES_TOP as i32 || y < 0 {
+                continue;
+            }
+            let y = y as u32;
+            let entry = if up { row.checked_sub(1).and_then(|index| self.entries.get(index)) } else { self.entries.get(row) };
+            let press = match entry {
+                None => Press::FolderUp,
+                Some(_) if up => Press::OpenEntry(row - 1),
+                Some(_) => Press::OpenEntry(row),
+            };
+            if self.pressed == Some(press) {
+                canvas.fill(Rect { x: 0, y, width: WIDTH, height: FILES_ROW }, home::GROUP_PRESSED);
+            }
+            let (symbol, color, name, detail) = match entry {
+                None => (App::Files, Rgb(0, 122, 255), "..".to_string(), "up".to_string()),
+                Some(entry) => {
+                    let (symbol, color) = match entry.kind {
+                        Kind::Directory => (App::Files, Rgb(0, 122, 255)),
+                        Kind::File | Kind::Link => (App::Document, home::GREY),
+                        Kind::Special => (App::Gpu, home::GREY),
+                    };
+                    (symbol, color, entry.name.clone(), entry.detail())
+                }
+            };
+            home::symbol_only(canvas, symbol, 20, y + (FILES_ROW - FILES_ICON) / 2, FILES_ICON, color);
+            let detail_width = home::text_width(&detail, TEXT_SMALL);
+            let name_x = 20 + FILES_ICON + 18;
+            let room = WIDTH - name_x - detail_width - 36;
+            let scale = if home::text_width(&name, TEXT_MEDIUM) <= room { TEXT_MEDIUM } else { TEXT_SMALL };
+            let name_y = y + (FILES_ROW - CHAR_HEIGHT * scale) / 2;
+            canvas.draw_text(name_x, name_y, scale, &fit(&name, room, scale), home::WHITE);
+            canvas.draw_text(WIDTH - 20 - detail_width, y + (FILES_ROW - CHAR_HEIGHT * TEXT_SMALL) / 2, TEXT_SMALL, &detail, home::GREY);
+            canvas.fill(Rect { x: name_x, y: y + FILES_ROW - 1, width: WIDTH - name_x, height: 1 }, home::SEPARATOR);
+        }
+        canvas.fill(Rect { x: 0, y: 0, width: WIDTH, height: FILES_TOP }, Rgb(0, 0, 0));
+        canvas.fill(Rect { x: 0, y: FILES_BOTTOM, width: WIDTH, height: HEIGHT - FILES_BOTTOM }, Rgb(0, 0, 0));
+        ios_header(canvas, status, "Files");
+        // The end of a long path, which says where it is.
+        let columns = ((WIDTH - 48) / (CHAR_WIDTH * TEXT_SMALL)) as usize;
+        let count = self.folder.chars().count();
+        let path: String = if count > columns {
+            format!("...{}", self.folder.chars().skip(count + 3 - columns).collect::<String>())
+        } else {
+            self.folder.clone()
+        };
+        canvas.draw_text(24, 122, TEXT_SMALL, &path, home::GREY);
+        if self.entries.is_empty() && self.message.is_empty() {
+            centered_text(canvas, 420, TEXT_SMALL, "Empty folder", home::GREY);
+        }
+        if !self.message.is_empty() {
+            let x = WIDTH - 24 - home::text_width(&self.message, TEXT_SMALL).min(WIDTH - 48);
+            canvas.draw_text(x, 86, TEXT_SMALL, &fit(&self.message, WIDTH - 48, TEXT_SMALL), home::GREY);
+        }
+    }
+
+    /// A file's lines, or its first bytes in hex.
+    fn render_file(&self, canvas: &mut Canvas) {
+        let name = files::file_name(&self.file_path);
+        canvas.draw_text(MARGIN, 26, TEXT_MEDIUM, &fit(name, WIDTH - 2 * MARGIN, TEXT_MEDIUM), ACCENT);
+        let shown = self.file_lines.len();
+        let size = if self.file_size as usize > files::VIEW_LIMIT {
+            format!("{}, the first {} shown", files::size_text(self.file_size), files::size_text(files::VIEW_LIMIT as u64))
+        } else {
+            files::size_text(self.file_size)
+        };
+        let info = if self.message.is_empty() { format!("{size}, {shown} lines") } else { self.message.clone() };
+        canvas.draw_text(MARGIN, 66, TEXT_SMALL, &fit(&info, WIDTH - 2 * MARGIN, TEXT_SMALL), if self.message.is_empty() { MUTED } else { ACCENT });
+        canvas.fill(Rect { x: 0, y: VIEW_TOP - 10, width: WIDTH, height: VIEW_BOTTOM - VIEW_TOP + 10 }, PANEL);
+        let first = (self.file_scroll / VIEW_LINE) as usize;
+        let rows = ((VIEW_BOTTOM - VIEW_TOP) / VIEW_LINE) as usize;
+        for (index, line) in self.file_lines.iter().skip(first).take(rows).enumerate() {
+            canvas.draw_text(12, VIEW_TOP + index as u32 * VIEW_LINE, TEXT_SMALL, line, FOREGROUND);
         }
     }
 
@@ -1977,6 +2986,50 @@ fn ring(canvas: &mut Canvas, cx: u32, cy: u32, radius: u32, color: Rgb) {
     fill_disc(canvas, cx, cy, radius - 3, PANEL);
 }
 
+/// Control Center's round buttons in the connectivity panel: centres and presses.
+fn control_rounds() -> [((u32, u32), App, Press); 4] {
+    let (left, top) = (CONNECTIVITY.x + 60, CONNECTIVITY.y + 60);
+    [
+        ((left, top), App::Wifi, Press::ControlWifi),
+        ((left + 116, top), App::Bluetooth, Press::ControlBluetooth),
+        ((left, top + 116), App::Gps, Press::ControlGps),
+        ((left + 116, top + 116), App::Radio, Press::ControlRadio),
+    ]
+}
+
+const CONTROL_TILES: [(App, Press); 4] =
+    [(App::Torch, Press::ControlTorch), (App::Camera, Press::ControlCamera), (App::Photos, Press::ControlPhotos), (App::Lock, Press::ControlLock)];
+
+fn control_tile(index: usize) -> Rect {
+    Rect { x: CONTROL_TILE_X[index], y: CONTROL_TILE_Y, width: CONTROL_TILE, height: CONTROL_TILE }
+}
+
+/// Control Center's buttons, then the rest of the screen, which closes it.
+fn control_buttons() -> Vec<Button> {
+    let mut buttons: Vec<Button> = control_rounds()
+        .into_iter()
+        .map(|((x, y), _, press)| {
+            let side = CONTROL_ROUND * 2;
+            Button::new(Rect { x: x - CONTROL_ROUND, y: y - CONTROL_ROUND, width: side, height: side }, "", press)
+        })
+        .collect();
+    for (index, &(_, press)) in CONTROL_TILES.iter().enumerate() {
+        buttons.push(Button::new(control_tile(index), "", press));
+    }
+    buttons.push(Button::new(CONTROL_WIDE, "", Press::ControlSettings));
+    // The panels themselves press nothing.
+    for panel in [CONNECTIVITY, BRIGHTNESS_SLIDER, VOLUME_SLIDER] {
+        buttons.push(Button::new(panel, "", Press::Nothing));
+    }
+    buttons.push(Button::new(Rect { x: 0, y: 0, width: WIDTH, height: HEIGHT }, "", Press::CloseControl));
+    buttons
+}
+
+/// A row of the display page's timeouts.
+fn timeout_row(index: usize) -> Rect {
+    Rect { x: 16, y: TIMEOUT_TOP + index as u32 * TIMEOUT_ROW, width: WIDTH - 32, height: TIMEOUT_ROW }
+}
+
 /// The passcode page's keys: 1 to 9 in rows of three, then CANCEL, 0 and DELETE.
 fn keypad_buttons() -> Vec<Button> {
     let key = |column: u32, row: u32, label: &str, press: Press| {
@@ -2001,6 +3054,21 @@ fn dim_wallpaper(y: u32) -> Rgb {
 fn centered_text(canvas: &mut Canvas, y: u32, scale: u32, text: &str, color: Rgb) {
     let text = fit(text, WIDTH, scale);
     canvas.draw_text(WIDTH.saturating_sub(home::text_width(&text, scale)) / 2, y, scale, &text, color);
+}
+
+/// The top of a page after the iPhone's: the status bar and a large title.
+fn ios_header(canvas: &mut Canvas, status: &Status, text: &str) {
+    home::status_bar(canvas, WIDTH, status);
+    canvas.draw_text(24, 74, TEXT_LARGE, text, home::WHITE);
+}
+
+/// A page's message, right-aligned beside or under its title.
+fn ios_message(canvas: &mut Canvas, y: u32, message: &str) {
+    if message.is_empty() {
+        return;
+    }
+    let text = fit(message, WIDTH - 48, TEXT_SMALL);
+    canvas.draw_text(WIDTH - 24 - home::text_width(&text, TEXT_SMALL), y, TEXT_SMALL, &text, ACCENT);
 }
 
 fn title(canvas: &mut Canvas, text: &str) {
@@ -2238,6 +3306,208 @@ mod tests {
         assert_eq!(output, Output::Headset);
     }
 
+    fn drag(ui: &mut Ui, from: (i32, i32), to: (i32, i32)) -> Vec<Request> {
+        let mut requests = Vec::new();
+        for step in 0..=10 {
+            let x = from.0 + (to.0 - from.0) * step / 10;
+            let y = from.1 + (to.1 - from.1) * step / 10;
+            requests.extend(ui.touch(Some((x, y))));
+        }
+        requests.extend(ui.touch(None));
+        requests
+    }
+
+    #[test]
+    fn control_center_pulls_down_from_the_top_right_and_closes() {
+        let mut ui = Ui::default();
+        // From the top left nothing opens; from the top right it does.
+        drag(&mut ui, (60, 10), (60, 300));
+        assert_eq!(ui.page, Page::Home);
+        drag(&mut ui, (480, 10), (480, 300));
+        assert_eq!(ui.page, Page::Control);
+        // Swiping up closes it, back to the page under it.
+        drag(&mut ui, (270, 800), (270, 500));
+        assert_eq!(ui.page, Page::Home);
+        // So does a tap outside its panels, and BACK.
+        tap_button(&mut ui, Press::OpenLevel);
+        drag(&mut ui, (480, 10), (480, 300));
+        assert_eq!((ui.page, ui.control_under), (Page::Control, Page::Level));
+        tap(&mut ui, 270, 760);
+        assert_eq!(ui.page, Page::Level);
+        drag(&mut ui, (480, 10), (480, 300));
+        ui.key(158);
+        assert_eq!(ui.page, Page::Level);
+        // Not over the lock screen.
+        ui.reset();
+        drag(&mut ui, (480, 10), (480, 300));
+        assert_eq!(ui.page, Page::Lock);
+    }
+
+    #[test]
+    fn control_center_buttons_leave_the_page_under_it_properly() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenCamera);
+        tap_button(&mut ui, Press::ToggleLive);
+        ui.open_control();
+        // Opening Photos from it stops live video on the camera page under it.
+        assert!(matches!(tap_button(&mut ui, Press::ControlPhotos), Some(Request::StopLive)));
+        assert_eq!(ui.page, Page::Photos);
+        ui.open_control();
+        assert!(matches!(tap_button(&mut ui, Press::ControlTorch), Some(Request::Hardware(devices::Command::Torch { front: false, on: true }))));
+        assert!(matches!(tap_button(&mut ui, Press::ControlTorch), Some(Request::Hardware(devices::Command::Torch { front: false, on: false }))));
+        assert!(matches!(tap_button(&mut ui, Press::ControlBluetooth), Some(Request::Bluetooth(true))));
+        assert!(matches!(tap_button(&mut ui, Press::ControlLock), Some(Request::ScreenOff)));
+        assert_eq!(ui.page, Page::Control);
+        // HOME closes it and goes home from the page under it.
+        ui.key(172);
+        assert_eq!(ui.page, Page::Home);
+    }
+
+    #[test]
+    fn sliders_set_brightness_at_once_and_keep_it_on_lifting() {
+        let mut ui = Ui::default();
+        ui.open_control();
+        let bottom = (BRIGHTNESS_SLIDER.y + BRIGHTNESS_SLIDER.height) as i32;
+        let x = (BRIGHTNESS_SLIDER.x + 50) as i32;
+        let requests = drag(&mut ui, (x, bottom - 100), (x, bottom - 400));
+        assert!(requests.len() > 2);
+        assert!(matches!(requests.last(), Some(Request::Display { brightness: 255, save: true, .. })));
+        assert!(requests[..requests.len() - 1].iter().all(|request| matches!(request, Request::Display { save: false, .. })));
+        // It stays open, and the slider pressed nothing.
+        assert_eq!(ui.page, Page::Control);
+        drag(&mut ui, (x, bottom - 10), (x, bottom + 50));
+        assert_eq!(ui.brightness, MIN_BRIGHTNESS);
+        // Volume, the other slider, goes from silent to full.
+        let x = (VOLUME_SLIDER.x + 50) as i32;
+        drag(&mut ui, (x, bottom - 100), (x, bottom - 400));
+        assert_eq!(ui.volume, VOLUME_STEPS);
+        // Dragging it up as far as a swipe does not close Control Center.
+        assert_eq!(ui.page, Page::Control);
+        for level in [MIN_BRIGHTNESS, 20, 80, 200, 255] {
+            assert_eq!(brightness_at(brightness_fraction(level)), level);
+        }
+    }
+
+    #[test]
+    fn the_display_page_sets_the_timeout() {
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenDisplay), None));
+        assert_eq!(ui.page, Page::Display);
+        assert!(matches!(tap_button(&mut ui, Press::Timeout(300)), Some(Request::Display { timeout: 300, save: true, .. })));
+        assert_eq!(ui.timeout, 300);
+        ui.key(158);
+        assert_eq!(ui.page, Page::Settings);
+        assert_eq!(timeout_text(30), "30 seconds");
+        assert_eq!(timeout_text(60), "1 minute");
+        assert_eq!(timeout_text(600), "10 minutes");
+    }
+
+    #[test]
+    fn the_flash_goes_with_the_photo() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenCamera);
+        tap_button(&mut ui, Press::ToggleFlash);
+        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo { camera: "rear", flash: true })));
+        // No flash button during live video.
+        tap_button(&mut ui, Press::ToggleLive);
+        assert!(ui.buttons().iter().all(|button| button.press != Press::ToggleFlash));
+    }
+
+    fn gallery(count: usize) -> Vec<(String, Option<photo::Rgb>)> {
+        let side = gallery::THUMB;
+        (0..count)
+            .map(|index| (format!("IMG_2026120{}_0000{:02}.jpg", 9 - index / 60, 59 - index % 60), Some(photo::Rgb { width: side, height: side, data: vec![90; side * side * 3] })))
+            .collect()
+    }
+
+    #[test]
+    fn photos_open_step_and_delete() {
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenPhotos), Some(Request::Gallery)));
+        ui.set_gallery(gallery(30));
+        assert_eq!(ui.message, "30 photos");
+        let Some(Request::ShowPhoto(name)) = tap_button(&mut ui, Press::OpenPhoto(5)) else { panic!() };
+        assert_eq!(name, ui.photos[5]);
+        assert_eq!(ui.page, Page::PhotoView);
+        // A preview for another photo is not shown.
+        ui.set_preview(&ui.photos[4].clone(), Ok(photo::Rgb { width: 3, height: 4, data: vec![0; 36] }));
+        assert!(ui.preview.is_none());
+        // Swiping left shows the next, older photo; right the newer one.
+        let Some(Request::ShowPhoto(older)) = drag(&mut ui, (400, 500), (150, 520)).pop() else { panic!() };
+        assert_eq!(older, ui.photos[6]);
+        let Some(Request::ShowPhoto(newer)) = drag(&mut ui, (150, 500), (400, 480)).pop() else { panic!() };
+        assert_eq!(newer, ui.photos[5]);
+        tap_button(&mut ui, Press::AskDeletePhoto);
+        assert_eq!(ui.page, Page::ConfirmDeletePhoto);
+        ui.key(158);
+        assert_eq!(ui.page, Page::PhotoView);
+        tap_button(&mut ui, Press::AskDeletePhoto);
+        let Some(Request::DeletePhoto(deleted)) = tap_button(&mut ui, Press::DeletePhoto) else { panic!() };
+        assert_eq!(deleted, name);
+        assert_eq!((ui.page, ui.photos.len(), ui.thumbs.len()), (Page::Photos, 29, 29));
+        assert!(!ui.photos.contains(&name));
+    }
+
+    #[test]
+    fn the_photo_grid_scrolls_without_opening_a_photo() {
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenPhotos);
+        ui.set_gallery(gallery(100));
+        let requests = drag(&mut ui, (200, 800), (200, 300));
+        assert!(requests.is_empty());
+        assert_eq!(ui.page, Page::Photos);
+        assert_eq!(ui.photos_scroll, 500);
+        // Not past the end.
+        drag(&mut ui, (200, 900), (200, 100));
+        drag(&mut ui, (200, 900), (200, 100));
+        drag(&mut ui, (200, 900), (200, 100));
+        assert_eq!(ui.photos_scroll, ui.scroll_limit(Scroll::Photos));
+        // A tap opens the photo under the finger.
+        let first_shown = ui.buttons().into_iter().find(|button| matches!(button.press, Press::OpenPhoto(_))).unwrap();
+        assert!(first_shown.area.y >= PHOTOS_TOP);
+        let Press::OpenPhoto(index) = first_shown.press else { panic!() };
+        assert!(index > 0);
+        assert!(matches!(tap_button(&mut ui, first_shown.press), Some(Request::ShowPhoto(_))));
+    }
+
+    #[test]
+    fn files_browse_read_and_delete() {
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenFiles), Some(Request::ListFolder(folder)) if folder == "/"));
+        ui.set_folder("/", Ok(vec![Entry { name: "data".to_string(), kind: Kind::Directory, size: 0 }]));
+        // At the root there is no row for going up.
+        let Some(Request::ListFolder(folder)) = tap_button(&mut ui, Press::OpenEntry(0)) else { panic!() };
+        assert_eq!(folder, "/data");
+        // A listing that arrives late, for another folder, is ignored.
+        ui.set_folder("/", Ok(Vec::new()));
+        ui.set_folder(
+            "/data",
+            Ok(vec![
+                Entry { name: "j2".to_string(), kind: Kind::Directory, size: 0 },
+                Entry { name: "notes.txt".to_string(), kind: Kind::File, size: 12 },
+            ]),
+        );
+        assert_eq!(ui.file_rows(), 3);
+        let Some(Request::ReadFile(path)) = tap_button(&mut ui, Press::OpenEntry(1)) else { panic!() };
+        assert_eq!(path, "/data/notes.txt");
+        ui.set_file(&path, Ok((vec!["hello".to_string()], 12)));
+        assert_eq!(ui.file_lines, ["hello"]);
+        tap_button(&mut ui, Press::AskDeleteFile);
+        let Some(Request::DeleteFile(deleted)) = tap_button(&mut ui, Press::DeleteFile) else { panic!() };
+        assert_eq!(deleted, "/data/notes.txt");
+        assert_eq!(ui.page, Page::Files);
+        // BACK goes up a folder, and at the root home.
+        assert!(matches!(ui.key(158), Some(Request::ListFolder(folder)) if folder == "/"));
+        ui.key(158);
+        assert_eq!(ui.page, Page::Home);
+        // Files outside /data and the card have no DELETE.
+        ui.page = Page::FileView;
+        ui.file_path = "/proc/version".to_string();
+        assert!(ui.buttons().is_empty());
+        ui.page = Page::Files;
+        assert!(matches!(tap_button(&mut ui, Press::Place(3)), Some(Request::ListFolder(folder)) if folder == gallery::DIR));
+    }
+
     #[test]
     fn torch_steps_through_both_lights() {
         use devices::Command::Torch as T;
@@ -2292,6 +3562,58 @@ mod tests {
         ui.entered = "12".to_string();
         ui.message = "Wrong passcode".to_string();
         for (page, name) in [(Page::Lock, "lock"), (Page::Passcode, "passcode"), (Page::Home, "home"), (Page::Settings, "settings"), (Page::Status, "status"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps"), (Page::Gpu, "gpu")] {
+            ui.page = page;
+            ui.render(&mut canvas, &status);
+            let bytes = (format.bits_per_pixel / 8) as usize;
+            let mut data = Vec::new();
+            for y in 0..format.height as usize {
+                for x in 0..format.width as usize {
+                    let at = y * format.stride as usize + x * bytes;
+                    let pixel = u32::from_le_bytes(canvas.pixels()[at..at + 4].try_into().unwrap());
+                    for channel in [format.red, format.green, format.blue] {
+                        data.push((pixel >> channel.offset) as u8);
+                    }
+                }
+            }
+            let image = photo::Rgb { width: format.width as usize, height: format.height as usize, data };
+            std::fs::write(std::env::temp_dir().join(format!("j2-{name}.jpg")), photo::encode_jpeg(&image, 90)).unwrap();
+        }
+        ui.message.clear();
+        let side = gallery::THUMB;
+        ui.photos = (0..22).map(|index| format!("IMG_20261205_21{:02}00.jpg", 59 - index)).collect();
+        ui.thumbs = (0..22)
+            .map(|index| {
+                let data = (0..side * side).flat_map(|at| [(index * 37 % 256) as u8, (at / side * 255 / side) as u8, (at % side * 255 / side) as u8]).collect();
+                Some(photo::Rgb { width: side, height: side, data })
+            })
+            .collect();
+        ui.photos_loaded = true;
+        ui.photos_scroll = 40;
+        ui.viewing = 3;
+        ui.preview = Some(photo::Rgb {
+            width: 540,
+            height: 720,
+            data: (0..540 * 720).flat_map(|at| [(at % 540 * 255 / 540) as u8, (at / 540 * 255 / 720) as u8, 120]).collect(),
+        });
+        ui.folder = "/data/j2".to_string();
+        ui.entries = vec![
+            Entry { name: "log".to_string(), kind: Kind::Directory, size: 0 },
+            Entry { name: "photos".to_string(), kind: Kind::Directory, size: 0 },
+            Entry { name: "bluetooth".to_string(), kind: Kind::File, size: 3 },
+            Entry { name: "network-restarts".to_string(), kind: Kind::File, size: 2 },
+            Entry { name: "sensors.csv".to_string(), kind: Kind::File, size: 834_000 },
+            Entry { name: "a-very-long-file-name-that-does-not-fit.txt".to_string(), kind: Kind::File, size: 1234 },
+            Entry { name: "tty".to_string(), kind: Kind::Special, size: 0 },
+        ];
+        ui.file_path = "/data/j2/log/init.log".to_string();
+        ui.file_size = 300_000;
+        ui.file_lines = files::view_lines(b"[0.89] starting\n[0.89] j2-init device report\n\tindented\nA long line that goes on and on past the width of the screen to wrap.\n", VIEW_COLUMNS);
+        ui.brightness = 80;
+        ui.timeout = 120;
+        ui.torch = Torch::Rear;
+        ui.bluetooth_on = true;
+        ui.control_under = Page::Home;
+        for (page, name) in [(Page::Control, "control"), (Page::Display, "display"), (Page::Photos, "photos"), (Page::PhotoView, "viewer"), (Page::Files, "files"), (Page::FileView, "file"), (Page::Camera, "camera"), (Page::Home, "home2"), (Page::Settings, "settings2")] {
             ui.page = page;
             ui.render(&mut canvas, &status);
             let bytes = (format.bits_per_pixel / 8) as usize;
@@ -2728,9 +4050,9 @@ mod tests {
         let mut ui = Ui::default();
         assert!(tap_button(&mut ui, Press::OpenCamera).is_none());
         assert_eq!(ui.page, Page::Camera);
-        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo("rear"))));
+        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo { camera: "rear", flash: false })));
         assert_eq!(ui.message, "Taking a photo...");
-        assert!(matches!(tap_button(&mut ui, Press::Photo("front")), Some(Request::Photo("front"))));
+        assert!(matches!(tap_button(&mut ui, Press::Photo("front")), Some(Request::Photo { camera: "front", flash: false })));
         // The size of a rear photo.
         ui.set_photo(&photo::Rgb { width: 1228, height: 1632, data: vec![128; 1228 * 1632 * 3] });
         let shown = ui.photo.as_ref().map(|image| (image.width, image.height));
@@ -2768,7 +4090,7 @@ mod tests {
         ui.show_live(frame.clone());
         assert!(ui.photo.is_none());
         // Stopped, REAR takes a photo again.
-        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo("rear"))));
+        assert!(matches!(tap_button(&mut ui, Press::Photo("rear")), Some(Request::Photo { camera: "rear", flash: false })));
 
         // Leaving the page stops it.
         tap_button(&mut ui, Press::ToggleLive);

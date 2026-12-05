@@ -147,7 +147,7 @@ scripts/console.ps1 -Lines 'info','log','dmesg 50'
 
 Commands: `help`, `info`, `ls`, `cat`, `write PATH VALUE`, `dmesg [LINES]`, `log`,
 `sh LINE`, `wifi`, `wifi join`, `wifi forget`, `dhcp`, `alpine LINE`,
-`recv NEW_FILE PORT`, `screen on|off`, `ui tap X Y`, `ui drag X1 Y1 X2 Y2`, `reboot [download|recovery]`,
+`recv NEW_FILE PORT`, `screen on|off`, `display [brightness N|timeout S]`, `ui tap X Y`, `ui drag X1 Y1 X2 Y2`, `reboot [download|recovery]`,
 `poweroff`.
 
 ## Touch panel
@@ -159,15 +159,15 @@ Since 2026-12-05 the home page is laid out after the iPhone's (`src/home.rs`): a
 gradient wallpaper; a status bar with the time, Wi-Fi (dim without an address), the
 battery's level and a battery that is green while charging and red at 20% or less; a
 clock widget with the date, the time in large stroke-drawn digits, the battery and the
-address; app icons in four columns with their names (Radio, GPS, Level, Devices, GPU);
-and a translucent dock of Camera, Console, Status and Settings. Icons are drawn from
+address; app icons in four columns with their names (Photos, Files, Radio, GPS, Level,
+Devices, GPU); and a translucent dock of Camera, Console, Status and Settings. Icons are drawn from
 circles, boxes, lines, arcs and triangles on a 64-unit grid, worked out once per size
 and kept as runs of pixels, and a pressed icon darkens. The time is UTC+8 (Taiwan,
 `home::UTC_OFFSET_SECONDS`) from SNTP, and `--:--` until the clock is set. Status is
 the former home page: uptime, battery, `/data`, USB, the address, the saved network,
 SSH, Bluetooth and the newest log lines, read every 2 seconds. Settings is a list, as
-on the iPhone, of Wi-Fi, Bluetooth, Touch and Power with their current values; BACK
-from those pages returns to Settings. The pages:
+on the iPhone, of Wi-Fi, Bluetooth, Display, Touch, Passcode and Power with their
+current values; BACK from those pages returns to Settings. The pages:
 
 - WI-FI scans and lists the 8 strongest WPA2 personal networks, without scrolling.
   Choosing one opens a keyboard for its passphrase, which shows only its last
@@ -177,7 +177,9 @@ from those pages returns to Settings. The pages:
   values, battery and age, and the 6 strongest devices by name or kind. ON and OFF
   do what `bluetooth on` and `bluetooth off` do, keeping the choice. From
   amazing-a32-os at d617ab7.
-- CAMERA takes photos and shows live video; see "Camera page on the panel".
+- CAMERA takes photos, with or without the flash, keeps them in Photos, and shows live
+  video; see "Camera page on the panel".
+- PHOTOS, FILES, DISPLAY and Control Center: see the sections after "Console page".
 - CONSOLE is a terminal with Alpine's shell; see "Console page" below.
 - LEVEL is a spirit level from the accelerometer; see "Level".
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
@@ -189,8 +191,9 @@ button acts when the finger lifts over it, and only if the finger came down on i
 the first finger counts. Scans, joins and the rest run on their own thread, so the
 panel keeps responding, and their results show as a message on the page.
 
-The screen turns off 60 seconds after the last touch, and drops anything typed. A
-touch or the power key turns it on, and the touch that wakes it presses nothing. While
+The screen turns off 60 seconds after the last touch, or as set on the display page,
+and drops anything typed. A touch or the power key turns it on, and the touch that
+wakes it presses nothing. While
 a finger moves, the page is redrawn at most 25 times a second. Charger mode keeps its
 own page and does not read the touch screen.
 
@@ -280,6 +283,66 @@ The framebuffer is `mtkfb`, 540x960 at 32 bits with red first in memory, three p
 in rows of 544 pixels (stride 2176). The backlight is 0 under this init, so the init
 sets it to 80 of 255; without that the page is drawn but the screen stays dark. The
 drawing code, `display.rs` and `fb.rs`, comes from amazing-a32-os.
+
+### Control Center
+
+After the iPhone's: a finger pulled down at least 90 px from the top right of any page
+(starting above y 44, right of the middle) opens it over that page; the lock screen
+and the passcode page do not have it. It closes with a swipe up, a tap outside its
+panels, or BACK; HOME closes it and then goes home from the page under it, so that
+page stops what it ran (live video, the level) as it would otherwise. It has:
+
+- round buttons for Wi-Fi (opens the Wi-Fi page), Bluetooth (the BLE scan on or off),
+  GPS and the FM radio (on or off), lit while on;
+- tall sliders for brightness and volume, dragged up or down. Brightness is set as the
+  finger moves and kept in `/data/j2/display` when it lifts; volume reaches the radio
+  if it plays;
+- square buttons for the rear torch, Camera, Photos and turning the screen off (which
+  locks the phone);
+- a wide panel with the battery and the network, which opens Settings.
+
+Messages from its buttons, such as `Bluetooth: turned on`, show under them.
+
+### Display
+
+Settings > Display has a brightness slider (4 to 255; the slider follows the square
+root of the level, so the dim end, where steps are easiest to see, gets more of it)
+and the time the screen stays on after the last touch: 15 or 30 seconds, 1, 2, 5 or 10
+minutes. Both are kept in `/data/j2/display` as `brightness N` and `timeout SECONDS`
+lines and read once /data is mounted, a second or so after boot; until then the
+backlight is 80 and the timeout 60 s. On the console, `display` shows them,
+`display brightness N` and `display timeout SECONDS` set and keep them. The backlight
+is written under one lock with the screen's on/off state, so a slider moving while the
+screen turns off cannot light it again.
+
+### Photos
+
+Photos taken on the camera page are kept in `/data/j2/photos` (`src/gallery.rs`) as
+`IMG_YYYYMMDD_HHMMSS.jpg` in local time (`IMG_0_UPTIME.jpg` before the clock is set),
+with a 540x720 preview and a 133x133 square thumbnail of its middle as binary PPM in
+`.previews/` and `.thumbs/`, so the panel shows them without a JPEG decoder. The
+JPEG is written last, under a temporary name, then renamed, so a photo is listed only
+once it is whole.
+
+PHOTOS shows the thumbnails newest first, four to a row, scrolled by dragging. A tap
+opens one in the viewer with its date and place (`4 of 22`); swiping left shows the
+next, older one and right the newer one, as do `<` and `>`. DELETE asks first and
+removes the JPEG, preview and thumbnail. BACK returns to the grid at the photo shown.
+Thumbnails and previews are read on a thread of their own, and dropped when the screen
+turns off. From the PC, `http://PHONE/photos/` lists them, each a link to its JPEG,
+behind the web password, as the cameras are.
+
+### Files
+
+FILES browses the whole file system, starting at `/` (`src/files.rs`). Each row has a
+folder, document or device symbol, the name and the size; `..` goes up, as does BACK.
+ROOT, DATA (`/data/j2`), CARD (`/mnt/sdcard`) and PHOTOS along the bottom jump there.
+A file opens as text, wrapped to the screen with tabs as spaces, or as a hex dump when
+its start holds NUL or many control bytes; only its first 64 KB is read. Only regular
+files are opened, with `O_NONBLOCK`, so devices are never read and a file like
+`/proc/kmsg` cannot hang it; each listing and read runs on a thread of its own. DELETE
+is offered only under `/data/` and `/mnt/sdcard/` (a file, a link or an empty folder)
+and asks first; the rest of the system cannot be deleted from the panel.
 
 ## Touch screen
 
@@ -576,7 +639,8 @@ USB, Wi-Fi, network, SSH, Bluetooth) and the last 40 lines of the persistent log
 reloads itself every 15 seconds. `/status.json` has the same values for scripts, and
 `/bluetooth.json` the devices the BLE scan heard (see Bluetooth). These only read: they
 take nothing but the path, so they have no login. The cameras (`/camera/...`, see
-Camera) need the web password. The firewall only lets private
+Camera) and the photos kept (`/photos/`, see Photos) need the web password. The
+firewall only lets private
 addresses reach port 80. It is part of the init (`src/web.rs`, ported from amazing-a32-os
 at 8073ff8), with no web server program, and does not run in charger mode.
 
@@ -816,7 +880,8 @@ ms copy, 56 ms develop, 44 ms encode, 2 ms send. Front: 17.6 fps, 26 KB frames, 
 
 Ported from amazing-a32-os 8594d69 (the panel part) and 70e8a34. The home page has
 a fourth button, CAMERA. On its page REAR and FRONT take a photo and show it shrunk
-to 540x717 (nothing is saved; the image is cleared when the screen turns off),
+to 540x717, and keep it in Photos (see Photos; the image on this page is cleared when
+the screen turns off),
 and LIVE shows rear video, turning into a red STOP. During video REAR and FRONT
 switch cameras. STOP, BACK, the screen turning off or 3 minutes end it; frames keep
 the screen on until then. The video thread keeps only the newest frame for the
@@ -848,6 +913,25 @@ The 0x10000000 mapping the driver allows does not show the clock generator: its
 reads do not match the kernel's `/proc/clkmgr/mux_test`, and writes are ignored.
 With debugfs mounted, `echo 'file kd_camera_hw.c +p' >
 /sys/kernel/debug/dynamic_debug/control` logs the power sequence.
+
+### Camera flash
+
+FLASH at the top right of the camera page (`FLASH OFF` / `FLASH ON`, hidden during
+live video) lights the LED beside the camera used from before the exposure is measured
+until the photo is taken, about 6 s for the rear camera with autofocus, so the
+exposure is set for the lit scene. There is no separate short pulse: Samsung's sysfs
+node takes only torch values. Probed on 2026-12-05 by writing values to
+`/sys/class/camera/flash/rear_flash` and reading the kernel log:
+
+| Value | Driver log | Use |
+|---|---|---|
+| `1003`, `1010` | `led brightness = 2` (of 31) | the torch (`1003` is what Android's torch writes) |
+| `100` | `led brightness = 9` | factory mode, about four times as bright: the rear flash |
+| `200`, `2` | `Invalid value` | refused |
+| `0` | `LED off` | off |
+
+The front LED (`front_flash`) has one level, `1`. The flash turns any torch off first
+and leaves both LEDs off afterwards, even when the photo fails.
 
 ## Level
 
@@ -1048,7 +1132,7 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | Rear camera, Sony IMX219, 8 MP | `kd_camera_hw` (242), I2C 0-0034, autofocus `MAINAF` at 0-0018 | Sensor list in `libcameracustom.so`. Photos work, autofocus not used (see Camera) |
 | Front camera, Samsung S5K5E3YX, 5 MP | `kd_camera_hw_bus2` (241), I2C 0-0020 | `/sys/class/camera/front/front_camfw`. Photos work (see Camera) |
 | ISP, sensor interface, MIPI | `camera-isp` (244), ION (10:62), M4U, `MTK_SMI` (245) | Device tree `ispsys`: 0x15004000+0x9000, 0x1500d000, 0x15000000+0x10000, 0x10215000+0x3000, 0x10211000 |
-| Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | Rear and front LEDs work as torches (see Devices page); not yet used as a camera flash |
+| Flash and torch LED | S2MU005 (`S2MU005_FLASH_LED`, `S2MU005_TORCH_LED`), `kd_camera_flashlight` (238) | Rear and front LEDs work as torches (see Devices page) and as the camera's flash (see Camera flash) |
 | Audio | ALSA card `mt-snd-card`, 23 PCM devices | Speaker, earpiece, microphone, headset and its microphone and button work (see Devices page) |
 | Accelerometer, Bosch BMA254 | input `accelerometer_sensor`, I2C 22-0018 | Used by the level page (see Level) |
 | Proximity, Sharp GP2AP070S | input `proximity_sensor`, I2C 22-0039 | Shown on the devices page. No light sensor was found |

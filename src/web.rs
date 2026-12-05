@@ -29,6 +29,10 @@ pub enum Route {
     Bluetooth,
     /// A new photo from the named camera, "rear" or "front".
     Photo(&'static str),
+    /// The photos kept on the panel, as a list of links.
+    Photos,
+    /// One kept photo, by its name.
+    SavedPhoto(String),
     /// Live video from the named camera, as MJPEG.
     Live(&'static str),
     NotFound,
@@ -58,6 +62,10 @@ pub fn route(request: &str) -> Route {
         "/camera/front.jpg" => Route::Photo("front"),
         "/camera/rear.mjpg" => Route::Live("rear"),
         "/camera/front.mjpg" => Route::Live("front"),
+        "/photos" | "/photos/" => Route::Photos,
+        path if path.strip_prefix("/photos/").is_some_and(crate::gallery::valid_name) => {
+            Route::SavedPhoto(path["/photos/".len()..].to_string())
+        }
         _ => Route::NotFound,
     }
 }
@@ -201,7 +209,7 @@ pre {{ margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6
 <body>
 <main>
 <h1>Galaxy J2 Prime</h1>
-<p>{} · refreshes every {REFRESH_SECONDS} s · <a href=\"/status.json\">JSON</a> · <a href=\"/bluetooth.json\">Bluetooth devices</a> · photo: <a href=\"/camera/rear.jpg\">rear</a>, <a href=\"/camera/front.jpg\">front</a> · live: <a href=\"/camera/rear.mjpg\">rear</a>, <a href=\"/camera/front.mjpg\">front</a></p>
+<p>{} · refreshes every {REFRESH_SECONDS} s · <a href=\"/status.json\">JSON</a> · <a href=\"/bluetooth.json\">Bluetooth devices</a> · photo: <a href=\"/camera/rear.jpg\">rear</a>, <a href=\"/camera/front.jpg\">front</a> · live: <a href=\"/camera/rear.mjpg\">rear</a>, <a href=\"/camera/front.mjpg\">front</a> · <a href=\"/photos/\">photos kept</a></p>
 <table>
 {table}</table>
 {sensor_section}<h2>Log, newest last</h2>
@@ -221,6 +229,19 @@ pub fn json(status: &Status, time: &str) -> String {
         fields.push(format!("\"{key}\":{}", escape_json(&value)));
     }
     format!("{{{}}}\n", fields.join(","))
+}
+
+/// The photos kept on the panel, newest first, each a link to its JPEG.
+pub fn photos_page(names: &[String]) -> String {
+    let items: String = names
+        .iter()
+        .map(|name| format!("<li><a href=\"/photos/{}\">{}</a></li>\n", escape_html(name), escape_html(&crate::gallery::caption(name))))
+        .collect();
+    let body = if names.is_empty() { "<p>No photos kept yet.</p>\n".to_string() } else { format!("<ol>\n{items}</ol>\n") };
+    format!(
+        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+<title>J2 Prime photos</title></head><body>\n<h1>Photos</h1>\n{body}<p><a href=\"/\">status</a></p>\n</body></html>\n"
+    )
 }
 
 /// A whole response. The connection is closed after it, so no keep-alive is offered.
@@ -437,6 +458,20 @@ mod tests {
         assert_eq!(route("GET /camera/side.jpg HTTP/1.1\r\n\r\n"), Route::NotFound);
         assert_eq!(route("GET /camera/rear.mjpg HTTP/1.1\r\n\r\n"), Route::Live("rear"));
         assert_eq!(route("GET /camera/front.mjpg HTTP/1.1\r\n\r\n"), Route::Live("front"));
+    }
+
+    #[test]
+    fn routes_kept_photos_by_name_only() {
+        assert_eq!(route("GET /photos/ HTTP/1.1\r\n\r\n"), Route::Photos);
+        assert_eq!(
+            route("GET /photos/IMG_20261205_210709.jpg HTTP/1.1\r\n\r\n"),
+            Route::SavedPhoto("IMG_20261205_210709.jpg".to_string())
+        );
+        assert_eq!(route("GET /photos/..%2Fpasscode HTTP/1.1\r\n\r\n"), Route::NotFound);
+        assert_eq!(route("GET /photos/IMG_x/../../passcode.jpg HTTP/1.1\r\n\r\n"), Route::NotFound);
+        let list = photos_page(&["IMG_20261205_210709.jpg".to_string()]);
+        assert!(list.contains("<a href=\"/photos/IMG_20261205_210709.jpg\">5 December 2026, 21:07</a>"));
+        assert!(photos_page(&[]).contains("No photos"));
     }
 
     #[test]

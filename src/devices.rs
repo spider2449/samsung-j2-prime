@@ -228,6 +228,21 @@ mod device {
         }
     }
 
+    /// The camera flash: the rear LED in the driver's factory mode, about four times
+    /// as bright as the torch (the driver logs brightness 9 of 31 against 2), or the
+    /// front LED, which has one level.
+    pub fn set_flash(front: bool, on: bool) -> io::Result<()> {
+        if on {
+            set_torch(!front, false)?;
+        }
+        match (front, on) {
+            (false, true) => fs::write(REAR_TORCH, "100"),
+            (true, true) => fs::write(FRONT_TORCH, "1"),
+            (false, false) => fs::write(REAR_TORCH, "0"),
+            (true, false) => fs::write(FRONT_TORCH, "0"),
+        }
+    }
+
     pub fn set_proximity(on: bool) -> io::Result<()> {
         let input = crate::pid1::find_input_dir(PROXIMITY_INPUT)?;
         fs::write(input.join("enable"), if on { "1" } else { "0" })

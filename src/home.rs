@@ -43,6 +43,15 @@ pub enum App {
     Touch,
     Power,
     Lock,
+    Photos,
+    Files,
+    /// Display and brightness: a sun.
+    Display,
+    /// Symbols for Control Center and lists, not apps.
+    Torch,
+    Speaker,
+    Document,
+    Check,
 }
 
 impl App {
@@ -62,6 +71,10 @@ impl App {
             App::Touch => (Rgb(255, 45, 85), WHITE),
             App::Power => (Rgb(52, 199, 89), WHITE),
             App::Lock => (Rgb(255, 59, 48), WHITE),
+            App::Photos => (Rgb(250, 250, 252), Rgb(255, 149, 0)),
+            App::Files => (Rgb(250, 250, 252), Rgb(0, 122, 255)),
+            App::Display => (Rgb(0, 122, 255), WHITE),
+            App::Torch | App::Speaker | App::Check | App::Document => (Rgb(99, 99, 102), WHITE),
         }
     }
 }
@@ -237,6 +250,53 @@ fn symbol(app: App) -> Vec<(bool, Shape)> {
             add(rounded(11.0, 30.0, 53.0, 58.0, 6.0)),
             cut(disc(32.0, 41.0, 4.5)),
             cut(rounded(30.0, 41.0, 34.0, 50.0, 1.5)),
+        ],
+        // A flower of eight petals around an open middle, as on the iPhone.
+        App::Photos => {
+            let mut shapes = Vec::new();
+            for petal in 0..8 {
+                let angle = (petal as f32 * 45.0).to_radians();
+                shapes.push(add(disc(32.0 + 15.0 * angle.cos(), 32.0 + 15.0 * angle.sin(), 10.0)));
+            }
+            shapes.push(cut(disc(32.0, 32.0, 6.0)));
+            shapes
+        }
+        App::Files => vec![
+            add(rounded(6.0, 12.0, 28.0, 24.0, 3.0)),
+            add(rounded(6.0, 18.0, 58.0, 52.0, 5.0)),
+            cut(rounded(6.0, 22.0, 58.0, 24.0, 0.0)),
+        ],
+        App::Display => {
+            let mut shapes = vec![add(disc(32.0, 32.0, 11.0))];
+            for ray in 0..8 {
+                let angle = (ray as f32 * 45.0).to_radians();
+                let (c, s) = (angle.cos(), angle.sin());
+                shapes.push(add(line(32.0 + 18.0 * c, 32.0 + 18.0 * s, 32.0 + 25.0 * c, 32.0 + 25.0 * s, 3.0)));
+            }
+            shapes
+        }
+        // A torch pointing up: a wide head, then the handle with its switch.
+        App::Torch => vec![
+            add(rounded(19.0, 6.0, 45.0, 16.0, 2.0)),
+            add(Shape::Triangle([19.0, 15.0, 45.0, 15.0, 38.0, 27.0])),
+            add(Shape::Triangle([19.0, 15.0, 38.0, 27.0, 26.0, 27.0])),
+            add(rounded(26.0, 26.0, 38.0, 58.0, 3.0)),
+            cut(rounded(30.0, 33.0, 34.0, 42.0, 2.0)),
+        ],
+        App::Speaker => vec![
+            add(rounded(6.0, 24.0, 20.0, 40.0, 2.0)),
+            add(Shape::Triangle([14.0, 32.0, 34.0, 10.0, 34.0, 54.0])),
+            add(Shape::Arc { x: 36.0, y: 32.0, inner: 8.0, outer: 13.0, a0: -50.0, a1: 50.0 }),
+            add(Shape::Arc { x: 36.0, y: 32.0, inner: 18.0, outer: 23.0, a0: -50.0, a1: 50.0 }),
+        ],
+        App::Check => vec![add(line(12.0, 34.0, 26.0, 48.0, 5.0)), add(line(26.0, 48.0, 52.0, 16.0, 5.0))],
+        // A page with lines of text.
+        App::Document => vec![
+            add(rounded(13.0, 5.0, 51.0, 59.0, 5.0)),
+            cut(rounded(18.0, 10.0, 46.0, 54.0, 2.0)),
+            add(rounded(23.0, 18.0, 41.0, 22.0, 1.5)),
+            add(rounded(23.0, 28.0, 41.0, 32.0, 1.5)),
+            add(rounded(23.0, 38.0, 41.0, 42.0, 1.5)),
         ],
     }
 }
@@ -599,7 +659,8 @@ mod tests {
     fn every_symbol_covers_part_of_its_icon() {
         for app in [
             App::Camera, App::Console, App::Status, App::Settings, App::Radio, App::Gps, App::Level,
-            App::Devices, App::Gpu, App::Wifi, App::Bluetooth, App::Touch, App::Power, App::Lock,
+            App::Devices, App::Gpu, App::Wifi, App::Bluetooth, App::Touch, App::Power, App::Lock, App::Photos,
+            App::Files, App::Display, App::Torch, App::Speaker, App::Check, App::Document,
         ] {
             let mask = Mask::new(Drawing::Symbol(app, 64));
             let covered: u32 = mask.runs.iter().map(|(_, first, end)| end - first).sum();

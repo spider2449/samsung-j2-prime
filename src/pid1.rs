@@ -199,8 +199,14 @@ const FB_SYSFS_DEV: &str = "/sys/class/graphics/fb0/dev";
 const FB_DEVICE: &str = "/dev/graphics/fb0";
 /// The backlight starts at 0 under this init, so the screen stays dark until it is set.
 const BACKLIGHT: &str = "/sys/class/leds/lcd-backlight/brightness";
-/// Out of 255. Low, because the page is text and the phone is usually on USB.
-const BACKLIGHT_LEVEL: &str = "80";
+/// The backlight's level out of 255 and the screen's timeout, as set on the display
+/// page or in Control Center, kept in DISPLAY_SETTING as `brightness N` and
+/// `timeout SECONDS` lines.
+static BRIGHTNESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::ui::DEFAULT_BRIGHTNESS);
+static SCREEN_TIMEOUT_SECONDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(crate::ui::DEFAULT_TIMEOUT);
+const DISPLAY_SETTING: &str = "/data/j2/display";
+/// Held while the backlight is written, by `set_screen` and `apply_display`.
+static BACKLIGHT_WRITE: Mutex<()> = Mutex::new(());
 const SCREEN_INTERVAL: Duration = Duration::from_secs(2);
 /// In charger mode the charging page animates, and turns off by itself, as on Android.
 const CHARGER_FRAME: Duration = Duration::from_millis(500);
@@ -224,9 +230,11 @@ const ACCEL_RAW: &str = "/sys/class/sensors/accelerometer_sensor/raw_data";
 /// chip's filter to 20 Hz. Reading `raw_data` while enabled returns the last value.
 const ACCEL_DELAY_NS: &str = "66000000";
 const ACCEL_INTERVAL: Duration = Duration::from_millis(66);
-/// The screen turns off this long after the last touch, as on the A32, so that the
-/// backlight does not stay on for a whole session.
-const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// The screen turns off this long after the last touch, 60 seconds unless set
+/// otherwise, so that the backlight does not stay on for a whole session.
+fn screen_timeout() -> Duration {
+    Duration::from_secs(u64::from(SCREEN_TIMEOUT_SECONDS.load(Ordering::Acquire)))
+}
 const SCREEN_LOG_LINES: usize = 40;
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
@@ -319,6 +327,65 @@ fn set_touch_wake(on: Option<bool>) -> io::Result<String> {
     send_to_panel(PanelInput::TouchWake(on));
     log(&describe(on));
     Ok(describe(on))
+}
+
+/// Reads the brightness and timeout, once /data is mounted.
+fn load_display() {
+    let text = fs::read_to_string(DISPLAY_SETTING).unwrap_or_default();
+    let (brightness, timeout) = parse_display(&text);
+    apply_display(brightness, timeout);
+    send_to_panel(PanelInput::Display { brightness, timeout });
+}
+
+/// `brightness N` and `timeout SECONDS` lines, each falling back to its default.
+fn parse_display(text: &str) -> (u8, u32) {
+    let value = |key: &str| {
+        text.lines().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.trim().parse::<u32>().ok()))
+    };
+    let brightness = value("brightness ").map_or(crate::ui::DEFAULT_BRIGHTNESS, |level| {
+        level.clamp(u32::from(crate::ui::MIN_BRIGHTNESS), 255) as u8
+    });
+    let timeout = value("timeout ").filter(|seconds| crate::ui::TIMEOUTS.contains(seconds)).unwrap_or(crate::ui::DEFAULT_TIMEOUT);
+    (brightness, timeout)
+}
+
+/// Sets the backlight's level, at once if the screen is on, and the timeout.
+fn apply_display(brightness: u8, timeout: u32) {
+    BRIGHTNESS.store(brightness.max(crate::ui::MIN_BRIGHTNESS), Ordering::Release);
+    SCREEN_TIMEOUT_SECONDS.store(timeout, Ordering::Release);
+    let _writing = BACKLIGHT_WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if SCREEN_ON.load(Ordering::Acquire) {
+        if let Err(err) = fs::write(BACKLIGHT, BRIGHTNESS.load(Ordering::Acquire).to_string()) {
+            log(&format!("screen: backlight: {err}"));
+        }
+    }
+}
+
+/// Sets and keeps the brightness and timeout, or with neither describes them.
+fn set_display(brightness: Option<u8>, timeout: Option<u32>) -> io::Result<String> {
+    let changes = brightness.is_some() || timeout.is_some();
+    let brightness = brightness.unwrap_or_else(|| BRIGHTNESS.load(Ordering::Acquire));
+    let timeout = timeout.unwrap_or_else(|| SCREEN_TIMEOUT_SECONDS.load(Ordering::Acquire));
+    let describe = || {
+        format!("display: brightness {brightness} of 255, screen off after {}", crate::ui::timeout_text(timeout))
+    };
+    if !changes {
+        return Ok(describe());
+    }
+    if brightness < crate::ui::MIN_BRIGHTNESS {
+        return Err(io::Error::other(format!("brightness is {} to 255", crate::ui::MIN_BRIGHTNESS)));
+    }
+    if !crate::ui::TIMEOUTS.contains(&timeout) {
+        return Err(io::Error::other(format!("timeout is one of {:?} seconds", crate::ui::TIMEOUTS)));
+    }
+    apply_display(brightness, timeout);
+    send_to_panel(PanelInput::Display { brightness, timeout });
+    if !crate::network::DATA_READY.load(Ordering::Acquire) {
+        return Err(io::Error::other("/data is not mounted, so the setting is not kept"));
+    }
+    fs::create_dir_all(SETTINGS_DIR)?;
+    fs::write(DISPLAY_SETTING, format!("brightness {brightness}\ntimeout {timeout}\n"))?;
+    Ok(describe())
 }
 
 /// Reads the passcode, once /data is mounted. Until then the lock screen opens on a
@@ -450,7 +517,7 @@ fn serve_web(mut stream: TcpStream) -> io::Result<()> {
     let plain = "text/plain; charset=utf-8";
     let request = String::from_utf8_lossy(&request);
     let route = web::route(&request);
-    if let Route::Photo(_) | Route::Live(_) = route {
+    if let Route::Photo(_) | Route::Live(_) | Route::Photos | Route::SavedPhoto(_) = route {
         let Some(password) = web_password() else {
             let text = "the cameras are off until a web password is set on the console\n";
             return stream.write_all(&web::response("403 Forbidden", plain, text));
@@ -478,7 +545,7 @@ fn serve_web(mut stream: TcpStream) -> io::Result<()> {
             web::response("200 OK", "application/json", &body)
         }
         // Takes a few seconds, during which other requests wait.
-        Route::Photo(camera) => match take_photo(camera) {
+        Route::Photo(camera) => match take_photo(camera, false) {
             Ok(photo) => web::response_bytes("200 OK", "image/jpeg", &photo.jpeg),
             Err(err) => web::response("503 Service Unavailable", plain, &format!("camera: {err}\n")),
         },
@@ -487,6 +554,15 @@ fn serve_web(mut stream: TcpStream) -> io::Result<()> {
             thread::spawn(move || serve_live(stream, camera));
             return Ok(());
         }
+        Route::Photos => match crate::gallery::list() {
+            Ok(names) => web::response("200 OK", "text/html; charset=utf-8", &web::photos_page(&names)),
+            Err(err) => web::response("503 Service Unavailable", plain, &format!("photos: {err}\n")),
+        },
+        Route::SavedPhoto(name) => match crate::gallery::jpeg(&name) {
+            Ok(jpeg) => web::response_bytes("200 OK", "image/jpeg", &jpeg),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => web::response("404 Not Found", plain, "not found\n"),
+            Err(err) => web::response("503 Service Unavailable", plain, &format!("photos: {err}\n")),
+        },
         Route::NotFound => web::response("404 Not Found", plain, "not found\n"),
         Route::MethodNotAllowed => web::response("405 Method Not Allowed", plain, "only GET\n"),
         Route::BadRequest => web::response("400 Bad Request", plain, "bad request\n"),
@@ -909,6 +985,16 @@ enum PanelInput {
     TouchWake(bool),
     /// The lock screen's passcode, once read or set.
     Passcode(Option<String>),
+    /// The brightness and screen timeout, once read or set.
+    Display { brightness: u8, timeout: u32 },
+    /// The photos kept, newest first, with their thumbnails.
+    Gallery(Vec<(String, Option<crate::photo::Rgb>)>),
+    /// A kept photo's preview, or why it could not be read.
+    Preview(String, Result<crate::photo::Rgb, String>),
+    /// A folder's entries, or why it could not be listed.
+    Folder(String, Result<Vec<crate::files::Entry>, String>),
+    /// The start of a file as lines, with its size.
+    FileText(String, Result<(Vec<String>, u64), String>),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1087,6 +1173,17 @@ impl PanelWork {
             Request::Level(on) => level_request(&mut self.level, panel, on),
             Request::Devices(on) => self.set_devices(on),
             Request::TerminalSize { .. } | Request::TerminalInput(_) => console_request(&mut self.shell, panel, request),
+            // A slider sends these as it moves, so they are applied here at once;
+            // only keeping them, when it is let go, waits for the worker.
+            Request::Display { brightness, timeout, save: false } => apply_display(brightness, timeout),
+            Request::ScreenOff => set_screen(false),
+            // Reading files and photos must not wait behind a photo or a scan, and
+            // a slow file must not hold up the worker, so each gets a thread.
+            request @ (Request::Gallery | Request::ShowPhoto(_) | Request::ListFolder(_) | Request::ReadFile(_)) => {
+                if let Err(err) = thread::Builder::new().name("panel-files".into()).spawn(move || files_request(request)) {
+                    panel.set_message(format!("Failed: {err}"));
+                }
+            }
             request => match PANEL_REQUESTS.get() {
                 Some(requests) => {
                     let _ = requests.send(request);
@@ -1494,7 +1591,7 @@ fn run_status_screen() -> io::Result<()> {
     if let Err(err) = framebuffer.unblank() {
         log(&format!("screen: unblank: {err}"));
     }
-    if let Err(err) = fs::write(BACKLIGHT, BACKLIGHT_LEVEL) {
+    if let Err(err) = fs::write(BACKLIGHT, BRIGHTNESS.load(Ordering::Acquire).to_string()) {
         log(&format!("screen: backlight: {err}"));
     }
     let format = framebuffer.format();
@@ -1554,6 +1651,8 @@ fn run_status_screen() -> io::Result<()> {
                         if let Some(request) = panel.touch(position) {
                             work.route(&mut panel, request);
                         }
+                        // Control Center's slider sets it too.
+                        VOLUME.store(panel.volume(), Ordering::Release);
                     }
                     // Keys work with the screen off too, but only home wakes it. The
                     // touch keys are brushed by accident, so they do nothing in the dark.
@@ -1581,6 +1680,11 @@ fn run_status_screen() -> io::Result<()> {
                     PanelInput::Supply(mode) => panel.set_supply(mode),
                     PanelInput::TouchWake(on) => panel.set_touch_wake(on),
                     PanelInput::Passcode(code) => panel.set_passcode(code),
+                    PanelInput::Display { brightness, timeout } => panel.set_display(brightness, timeout),
+                    PanelInput::Gallery(photos) => panel.set_gallery(photos),
+                    PanelInput::Preview(name, preview) => panel.set_preview(&name, preview),
+                    PanelInput::Folder(folder, entries) => panel.set_folder(&folder, entries),
+                    PanelInput::FileText(path, lines) => panel.set_file(&path, lines),
                     PanelInput::GpuImage(image) => {
                         last_use = Instant::now();
                         panel.set_gpu_image(image);
@@ -1651,7 +1755,7 @@ fn run_status_screen() -> io::Result<()> {
             if panel.keeps_screen_on() {
                 last_use = Instant::now();
             }
-            if on && last_use.elapsed() >= SCREEN_TIMEOUT {
+            if on && last_use.elapsed() >= screen_timeout() {
                 set_screen(false);
             }
             if !SCREEN_ON.load(Ordering::Acquire) && was_on {
@@ -1671,7 +1775,9 @@ fn run_status_screen() -> io::Result<()> {
                 screen::draw_charging(&mut canvas, format.width, format.height, &read_charging(frame));
             } else {
                 if status.as_ref().is_none_or(|(read_at, _)| read_at.elapsed() >= SCREEN_INTERVAL) {
-                    status = Some((Instant::now(), read_status()));
+                    let read = read_status();
+                    panel.note_status(&read);
+                    status = Some((Instant::now(), read));
                 }
                 if let Some((_, status)) = &status {
                     panel.render(&mut canvas, status);
@@ -1689,12 +1795,48 @@ fn run_status_screen() -> io::Result<()> {
             let next = match &status {
                 Some((read_at, _)) if SCREEN_ON.load(Ordering::Acquire) => SCREEN_INTERVAL
                     .saturating_sub(read_at.elapsed())
-                    .min(SCREEN_TIMEOUT.saturating_sub(last_use.elapsed())),
+                    .min(screen_timeout().saturating_sub(last_use.elapsed())),
                 // Off, or nothing read yet: turning the screen on wakes this thread.
                 _ => SCREEN_INTERVAL,
             };
             thread::park_timeout(next);
         }
+    }
+}
+
+/// Reads photos and files for the panel, on a thread of its own.
+fn files_request(request: Request) {
+    let text = |err: io::Error| err.to_string();
+    match request {
+        Request::Gallery => {
+            let names = crate::gallery::list().unwrap_or_else(|err| {
+                log(&format!("photos: not listed: {err}"));
+                Vec::new()
+            });
+            let photos = names
+                .into_iter()
+                .map(|name| {
+                    let thumb = crate::gallery::thumbnail(&name).ok();
+                    (name, thumb)
+                })
+                .collect();
+            send_to_panel(PanelInput::Gallery(photos));
+        }
+        Request::ShowPhoto(name) => {
+            let preview = crate::gallery::preview(&name).map_err(text);
+            send_to_panel(PanelInput::Preview(name, preview));
+        }
+        Request::ListFolder(folder) => {
+            let entries = crate::files::list(&folder).map_err(text);
+            send_to_panel(PanelInput::Folder(folder, entries));
+        }
+        Request::ReadFile(path) => {
+            let lines = crate::files::read_start(&path)
+                .map(|(bytes, size)| (crate::files::view_lines(&bytes, crate::ui::VIEW_COLUMNS), size))
+                .map_err(text);
+            send_to_panel(PanelInput::FileText(path, lines));
+        }
+        _ => {}
     }
 }
 
@@ -1730,15 +1872,51 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
             }
             // Handled by the panel loop, which owns the view; never sent here.
             Request::Live(_) | Request::StopLive => {}
-            Request::Photo(camera) => match take_photo(camera) {
+            Request::Photo { camera, flash } => match take_photo(camera, flash) {
                 Ok(photo) => {
-                    say(format!("{camera}: {:.1} s, level {:.0}", photo.elapsed.as_secs_f32(), photo.mean_level));
-                    send_to_panel(PanelInput::Photo(photo.image));
+                    let taken = format!("{:.1} s", photo.elapsed.as_secs_f32());
+                    send_to_panel(PanelInput::Photo(photo.image.clone()));
+                    say(save_photo(&photo).map_or_else(
+                        |err| format!("Taken in {taken}, not kept: {err}"),
+                        |_| format!("Kept in Photos, taken in {taken}"),
+                    ));
                 }
                 Err(err) => say(format!("Photo failed: {err}")),
             },
-            // Handled by the panel loop, which owns the shell; never sent here.
-            Request::TerminalSize { .. } | Request::TerminalInput(_) | Request::Level(_) | Request::Devices(_) => {}
+            Request::Display { brightness, timeout, .. } => {
+                if let Err(err) = set_display(Some(brightness), Some(timeout)) {
+                    say(format!("Display: {err}"));
+                }
+            }
+            Request::DeletePhoto(name) => match crate::gallery::delete(&name) {
+                Ok(()) => {
+                    log(&format!("photos: deleted {name}"));
+                    say("Deleted".to_string());
+                }
+                Err(err) => say(format!("Not deleted: {err}")),
+            },
+            Request::DeleteFile(path) => {
+                match crate::files::delete(&path) {
+                    Ok(()) => {
+                        log(&format!("files: deleted {path}"));
+                        say(format!("Deleted {}", crate::files::file_name(&path)));
+                    }
+                    Err(err) => say(format!("Not deleted: {err}")),
+                }
+                let folder = crate::files::parent(&path).unwrap_or_else(|| "/".to_string());
+                let entries = crate::files::list(&folder).map_err(|err| err.to_string());
+                send_to_panel(PanelInput::Folder(folder, entries));
+            }
+            // Handled by the panel loop; never sent here.
+            Request::TerminalSize { .. }
+            | Request::TerminalInput(_)
+            | Request::Level(_)
+            | Request::Devices(_)
+            | Request::ScreenOff
+            | Request::Gallery
+            | Request::ShowPhoto(_)
+            | Request::ListFolder(_)
+            | Request::ReadFile(_) => {}
             Request::Hardware(command) => match hardware_command(command) {
                 Ok(text) => say(capitalize(&text)),
                 Err(err) => say(format!("Failed: {err}")),
@@ -1818,10 +1996,15 @@ fn set_screen(on: bool) {
     if on {
         SCREEN_ON_AT.store(since_start().as_millis() as u64, Ordering::Release);
     }
-    SCREEN_ON.store(on, Ordering::Release);
-    let level = if on { BACKLIGHT_LEVEL } else { "0" };
-    if let Err(err) = fs::write(BACKLIGHT, level) {
-        log(&format!("screen: backlight: {err}"));
+    {
+        // With the brightness changing on another thread, the level written last
+        // must match SCREEN_ON.
+        let _writing = BACKLIGHT_WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        SCREEN_ON.store(on, Ordering::Release);
+        let level = if on { BRIGHTNESS.load(Ordering::Acquire) } else { 0 };
+        if let Err(err) = fs::write(BACKLIGHT, level.to_string()) {
+            log(&format!("screen: backlight: {err}"));
+        }
     }
     if let Some(screen) = SCREEN_THREAD.get() {
         screen.unpark();
@@ -2247,6 +2430,7 @@ fn storage_and_network() {
             log("data: mounted");
             load_touch_wake();
             load_passcode();
+            load_display();
             if let Err(err) = start_persistent_log() {
                 log(&format!("log: not kept across restarts: {err}"));
             }
@@ -2485,7 +2669,7 @@ impl Platform for KernelPlatform {
     fn photo(&self, camera: &str, path: &str) -> io::Result<String> {
         // Like `recv`, never replace an existing file.
         let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let photo = take_photo(camera)?;
+        let photo = take_photo(camera, false)?;
         file.write_all(&photo.jpeg)?;
         Ok(format!("{}, saved to {path}", describe_photo(camera, &photo)))
     }
@@ -2518,6 +2702,10 @@ impl Platform for KernelPlatform {
 
     fn passcode(&self, code: Option<&str>) -> io::Result<String> {
         set_passcode(code)
+    }
+
+    fn display(&self, brightness: Option<u8>, timeout: Option<u32>) -> io::Result<String> {
+        set_display(brightness, timeout)
     }
 
     fn radio(&self, command: crate::fm::Command) -> io::Result<String> {
@@ -2596,14 +2784,39 @@ impl Platform for KernelPlatform {
 /// JPEG quality for photos, as on the A32.
 const PHOTO_QUALITY: u32 = 85;
 
+/// Keeps a photo taken on the panel in Photos, and returns its name.
+fn save_photo(photo: &camera::Photo) -> io::Result<String> {
+    if !crate::network::DATA_READY.load(Ordering::Acquire) {
+        return Err(io::Error::other("/data is not mounted"));
+    }
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let name = crate::gallery::save(&photo.jpeg, &photo.image, now, since_start().as_secs())?;
+    log(&format!("photos: kept {name}, {} bytes", photo.jpeg.len()));
+    Ok(name)
+}
+
 /// Takes a photo with the named camera ("rear" or "front") and logs the result.
-fn take_photo(name: &str) -> io::Result<camera::Photo> {
+/// With `flash`, the LED beside that camera lights the scene from before the
+/// exposure is measured until the photo is taken.
+fn take_photo(name: &str, flash: bool) -> io::Result<camera::Photo> {
     if CHARGING_ONLY.load(Ordering::Acquire) {
         return Err(io::Error::other("not available in charger mode"));
     }
     let camera = camera::by_name(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("no camera named {name}")))?;
-    match camera::take(camera, PHOTO_QUALITY) {
+    let front = name == "front";
+    if flash {
+        if let Err(err) = crate::devices::set_flash(front, true) {
+            log(&format!("camera: flash failed: {err}"));
+        }
+    }
+    let taken = camera::take(camera, PHOTO_QUALITY);
+    if flash {
+        if let Err(err) = crate::devices::set_flash(front, false) {
+            log(&format!("camera: flash off failed: {err}"));
+        }
+    }
+    match taken {
         Ok(photo) => {
             log(&format!("camera: {}", describe_photo(name, &photo)));
             Ok(photo)

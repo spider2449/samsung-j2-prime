@@ -31,6 +31,10 @@ mod devices;
 mod display;
 #[cfg(target_os = "linux")]
 mod fb;
+#[cfg(any(target_os = "linux", test))]
+mod files;
+#[cfg(any(target_os = "linux", test))]
+mod gallery;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fm;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
