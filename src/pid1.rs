@@ -1382,8 +1382,13 @@ pub fn run() -> ! {
         if let Err(err) = thread::Builder::new().spawn(charger_service) {
             log(&format!("charger thread failed: {err}"));
         }
-    } else if let Err(err) = thread::Builder::new().spawn(crate::alpine::ssh_service) {
-        log(&format!("ssh thread failed: {err}"));
+    } else {
+        if let Err(err) = thread::Builder::new().spawn(crate::alpine::ssh_service) {
+            log(&format!("ssh thread failed: {err}"));
+        }
+        if let Err(err) = thread::Builder::new().spawn(crate::alpine::mdns_service) {
+            log(&format!("mdns thread failed: {err}"));
+        }
     }
     // A display failure leaves the console usable.
     if let Err(err) = thread::Builder::new().spawn(status_screen) {

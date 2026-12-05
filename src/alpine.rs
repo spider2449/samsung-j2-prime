@@ -34,6 +34,13 @@ const ROOT_HOST_KEY: &str = "/data/alpine/etc/ssh/ssh_host_ed25519_key";
 const SSHD_LOG: &str = "/run/sshd.log";
 const SERVICE_CHECK: Duration = Duration::from_secs(5);
 
+const AVAHI: &str = "/usr/sbin/avahi-daemon";
+const ROOT_AVAHI: &str = "/data/alpine/usr/sbin/avahi-daemon";
+const AVAHI_USER: &str = "avahi";
+const ROOT_GROUP: &str = "/data/alpine/etc/group";
+const AVAHI_LOG: &str = "/run/avahi.log";
+const MDNS_PORT: &str = "5353";
+
 const IPTABLES: &str = "/system/bin/iptables";
 const IP6TABLES: &str = "/system/bin/ip6tables";
 // SSH and the web status page are only for local networks. A router that forwards a
@@ -88,6 +95,11 @@ pub fn apply_firewall() -> io::Result<()> {
         for source in LOCAL_SOURCES {
             rules.push(vec!["-A", "INPUT", "-p", "tcp", "--dport", port, "-s", source, "-j", "ACCEPT"]);
         }
+    }
+    // mDNS queries for j2.local. They go to a multicast address, so they never look
+    // like replies to the phone.
+    for source in LOCAL_SOURCES {
+        rules.push(vec!["-A", "INPUT", "-p", "udp", "--dport", MDNS_PORT, "-s", source, "-j", "ACCEPT"]);
     }
     for rule in &rules {
         table_command(IPTABLES, rule)?;
@@ -249,30 +261,55 @@ pub fn ssh_running() -> bool {
     SSH_RUNNING.load(Ordering::Acquire)
 }
 
-/// Keeps `sshd` running once the firewall is ready and Alpine has it with a host
-/// key, so that installing needs no restart. It starts again whenever it ends.
+/// Keeps `sshd` running once Alpine has it with a host key, so that installing needs
+/// no restart.
 pub fn ssh_service() {
+    keep_running(
+        "ssh: sshd",
+        SSHD_LOG,
+        || crate::pid1::heartbeat(crate::watchdog::Service::Ssh),
+        || Path::new(ROOT_SSHD).exists() && Path::new(ROOT_HOST_KEY).exists(),
+        start_sshd,
+        |running| SSH_RUNNING.store(running, Ordering::Release),
+    );
+}
+
+/// Keeps `avahi-daemon` running once Alpine has it, so that `j2.local` finds the
+/// phone at whatever address DHCP gave it.
+pub fn mdns_service() {
+    keep_running("mdns: avahi-daemon", AVAHI_LOG, || {}, || Path::new(ROOT_AVAHI).exists(), start_avahi, |_| {});
+}
+
+/// Starts a program once the firewall is ready and `installed` says Alpine has it,
+/// and starts it again whenever it ends. `beat` runs on every check.
+fn keep_running(
+    name: &str,
+    log_path: &str,
+    beat: impl Fn(),
+    installed: impl Fn() -> bool,
+    start: impl Fn() -> io::Result<u32>,
+    set_running: impl Fn(bool),
+) {
     let mut reported = false;
     loop {
-        crate::pid1::heartbeat(crate::watchdog::Service::Ssh);
-        let installed = Path::new(ROOT_SSHD).exists() && Path::new(ROOT_HOST_KEY).exists();
-        if FIREWALL_READY.load(Ordering::Acquire) && installed {
-            match start_sshd() {
+        beat();
+        if FIREWALL_READY.load(Ordering::Acquire) && installed() {
+            match start() {
                 Ok(process) => {
-                    log(&format!("ssh: sshd started as {process}"));
-                    SSH_RUNNING.store(true, Ordering::Release);
+                    log(&format!("{name} started as {process}"));
+                    set_running(true);
                     // The reaper collects it, so its entry in /proc shows it ended.
                     let entry = format!("/proc/{process}");
                     while Path::new(&entry).exists() {
-                        crate::pid1::heartbeat(crate::watchdog::Service::Ssh);
+                        beat();
                         thread::sleep(SERVICE_CHECK);
                     }
-                    SSH_RUNNING.store(false, Ordering::Release);
-                    log(&format!("ssh: sshd ended, see {SSHD_LOG}"));
+                    set_running(false);
+                    log(&format!("{name} ended, see {log_path}"));
                     reported = false;
                 }
                 Err(err) if !reported => {
-                    log(&format!("ssh: {err}"));
+                    log(&format!("{name}: {err}"));
                     reported = true;
                 }
                 Err(_) => {}
@@ -280,6 +317,24 @@ pub fn ssh_service() {
         }
         thread::sleep(SERVICE_CHECK);
     }
+}
+
+fn start_avahi() -> io::Result<u32> {
+    prepare()?;
+    let group = fs::read_to_string(ROOT_GROUP)?;
+    if let Some(updated) = crate::mdns::with_network_member(&group, AVAHI_USER) {
+        fs::write(ROOT_GROUP, updated)?;
+        log("mdns: added avahi to the network group");
+    }
+    fs::write(crate::mdns::CONFIG_PATH, crate::mdns::CONFIG)?;
+    let log_file = File::options().create(true).append(true).open(AVAHI_LOG)?;
+    // In the foreground, so that the process to watch is the daemon itself.
+    let child = chroot_command(AVAHI)?
+        .args(["-f", crate::mdns::CONFIG_PATH])
+        .stdout(log_file.try_clone()?)
+        .stderr(log_file)
+        .spawn()?;
+    Ok(child.id())
 }
 
 fn start_sshd() -> io::Result<u32> {

@@ -47,6 +47,8 @@ mod modem;
 mod input;
 #[cfg(any(target_os = "linux", test))]
 mod level;
+#[cfg(any(target_os = "linux", test))]
+mod mdns;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]

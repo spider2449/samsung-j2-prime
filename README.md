@@ -622,11 +622,27 @@ with a `j2 ssh-ed25519 ...` line in `known_hosts`. Test results:
 - `reboot -f` inside Alpine restarts the phone. The SSH session does not end cleanly,
   so a script should run `(sleep 1; reboot -f) >/dev/null 2>&1 &` instead.
 
+### j2.local
+
+Once Alpine has `avahi` (`apk add avahi`), the init keeps `avahi-daemon` running the
+way it keeps `sshd`, so the phone answers for `j2.local` at whatever address DHCP gave
+it, and `HostName j2.local` can replace the address above. The configuration is written
+to `/run/avahi-daemon.conf` at each start and passed with `-f`: no D-Bus, IPv4 only.
+With only `use-ipv6=no`, avahi still announced the IPv6 link-local address, Windows
+pinged `j2.local` there and the firewall dropped it, so `publish-aaaa-on-ipv4=no` too.
+The Android kernel lets only group 3003 open network sockets, and avahi drops to its
+own user, so the init adds `avahi` to that group in Alpine's `/etc/group`. Its output
+goes to `/run/avahi.log`. Ported from amazing-a32-os aa63eed.
+
+The same commit there made half of RAM a zram swap device. That was left out here: the
+J2's kernel has no zram (only Samsung's `vnswap`, which swaps to a file on the eMMC),
+and the system uses about 50 MB of its 1.4 GB.
+
 ## Firewall
 
 The init sets the firewall with the stock `iptables` before Wi-Fi starts. Incoming traffic
-is dropped, except replies to connections from the phone, ping, DHCP replies, and SSH and
-the web status page from private addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+is dropped, except replies to connections from the phone, ping, DHCP replies, and SSH,
+the web status page and mDNS (UDP 5353) from private addresses (`10.0.0.0/8`, `172.16.0.0/12`,
 `192.168.0.0/16`). All incoming IPv6 is dropped. Neither `sshd` nor the web status page
 starts unless all rules were applied. `recv` opens its port only while it runs. The
 `state` match works. `sh /system/bin/iptables -S INPUT` on the console lists the rules
