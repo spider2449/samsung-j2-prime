@@ -20,10 +20,12 @@ pub struct Status {
     /// The Unix time, for the clock.
     pub time: Option<u64>,
     pub battery: String,
-    /// For the status bar: the level, whether it is charging, and whether Wi-Fi
-    /// has an address.
+    /// For the status bar: the level, whether it is charging, whether a charger is
+    /// attached (it may be holding the battery, full or at a set limit), and
+    /// whether Wi-Fi has an address.
     pub battery_percent: Option<u32>,
     pub charging: bool,
+    pub charger: bool,
     pub wifi_up: bool,
     pub data: String,
     pub usb: String,

@@ -587,7 +587,7 @@ pub fn status_icons(canvas: &mut Canvas, width: u32, status: &Status) {
     // The battery: an outline, filled as far as its level, and its cap.
     let body = Rect { x: width - 30 - 46, y: 15, width: 42, height: 21 };
     let percent = status.battery_percent.unwrap_or(0).min(100);
-    let fill = if status.charging {
+    let fill = if status.charging || status.charger {
         GREEN
     } else if percent <= 20 {
         RED
@@ -600,12 +600,51 @@ pub fn status_icons(canvas: &mut Canvas, width: u32, status: &Status) {
     let level = Rect { width: (inner.width * percent).div_ceil(100), ..inner };
     rounded_box(canvas, level, 2, |_| fill);
     canvas.fill(Rect { x: body.x + body.width + 1, y: body.y + 6, width: 3, height: 9 }, mix(WHITE, Rgb(0, 0, 0), 0.55));
+    if status.charging || status.charger {
+        bolt(canvas, body.x + body.width / 2, body.y + body.height / 2);
+    }
 
     let text = status.battery_percent.map_or_else(String::new, |percent| format!("{percent}%"));
     let text_x = body.x - 10 - text_width(&text, 2);
     canvas.draw_text(text_x, 19, 2, &text, WHITE);
     let wifi = if status.wifi_up { WHITE } else { mix(WHITE, Rgb(0, 0, 0), 0.6) };
     symbol_only(canvas, App::Wifi, text_x - 12 - 30, 11, 30, wifi);
+}
+
+/// A lightning bolt centred on (x, y), white with a black edge so that it shows on
+/// the battery's fill and on the empty part alike.
+fn bolt(canvas: &mut Canvas, x: u32, y: u32) {
+    // Two triangles on a 16 x 24 grid: the top half and the bottom half.
+    let halves = [
+        Shape::Triangle([11.0, 0.0, 1.0, 14.0, 9.0, 14.0]),
+        Shape::Triangle([7.0, 9.0, 15.0, 9.0, 5.0, 23.0]),
+    ];
+    let inside = |px: i32, py: i32| halves.iter().any(|half| half.contains(px as f32 + 0.5, py as f32 + 0.5));
+    let (left, top) = (x as i32 - 8, y as i32 - 12);
+    for py in -1..25 {
+        for px in -1..17 {
+            let color = if inside(px, py) {
+                WHITE
+            } else if (-1..=1).any(|dy| (-1..=1).any(|dx| inside(px + dx, py + dy))) {
+                Rgb(0, 0, 0)
+            } else {
+                continue;
+            };
+            canvas.fill(Rect { x: (left + px) as u32, y: (top + py) as u32, width: 1, height: 1 }, color);
+        }
+    }
+}
+
+/// How the charger is doing, for a battery line: charging, or attached but holding
+/// the battery (full, or at the limit set on the Power page).
+pub fn charge_text(status: &Status) -> Option<&'static str> {
+    if status.charging {
+        Some("charging")
+    } else if status.charger {
+        Some("plugged in")
+    } else {
+        None
+    }
 }
 
 /// The clock widget: the date, the time large, and the battery and Wi-Fi under them.
@@ -619,8 +658,10 @@ pub fn clock_widget(canvas: &mut Canvas, area: Rect, screen_height: u32, status:
     clock_text(canvas, left + 4, area.y + 64, 112, &time, WHITE);
     let soft = mix(WHITE, Rgb(0, 0, 0), 0.25);
     let battery = match status.battery_percent {
-        Some(percent) if status.charging => format!("{percent}%, charging"),
-        Some(percent) => format!("{percent}%"),
+        Some(percent) => match charge_text(status) {
+            Some(charge) => format!("{percent}%, {charge}"),
+            None => format!("{percent}%"),
+        },
         None => "?".to_string(),
     };
     let address = status.wifi.split('/').next().unwrap_or_default();

@@ -2305,9 +2305,10 @@ impl Ui {
         let time = clock.map_or_else(|| "--:--".to_string(), home::Clock::time_text);
         let time_x = (WIDTH - home::clock_text_width(&time, LOCK_CLOCK_HEIGHT)) / 2;
         home::clock_text(canvas, time_x, LOCK_CLOCK_Y - lift, LOCK_CLOCK_HEIGHT, &time, home::WHITE);
-        if let Some(percent) = status.battery_percent.filter(|_| status.charging) {
+        if let Some(percent) = status.battery_percent.filter(|_| home::charge_text(status).is_some()) {
             let y = LOCK_CLOCK_Y + LOCK_CLOCK_HEIGHT + 28 - lift;
-            centered_text(canvas, y, TEXT_SMALL, &format!("Charging, {percent}%"), home::WHITE);
+            let charge = if status.charging { "Charging" } else { "Plugged in" };
+            centered_text(canvas, y, TEXT_SMALL, &format!("{charge}, {percent}%"), home::WHITE);
         }
         let hint = if self.passcode.is_some() { "Swipe up to unlock" } else { "Swipe up to open" };
         centered_text(canvas, LOCK_HINT_Y, TEXT_SMALL, hint, home::mix(home::WHITE, Rgb(0, 0, 0), 0.2));
@@ -2500,8 +2501,10 @@ impl Ui {
         }
         panel(canvas, CONTROL_WIDE, 28, if self.pressed == Some(Press::ControlSettings) { 0.4 } else { off });
         let battery = match status.battery_percent {
-            Some(percent) if status.charging => format!("Battery {percent}%, charging"),
-            Some(percent) => format!("Battery {percent}%"),
+            Some(percent) => match home::charge_text(status) {
+                Some(charge) => format!("Battery {percent}%, {charge}"),
+                None => format!("Battery {percent}%"),
+            },
             None => "Battery ?".to_string(),
         };
         let wifi = if status.wifi_up { format!("Wi-Fi {}", status.network) } else { "Wi-Fi not connected".to_string() };
@@ -3541,6 +3544,7 @@ mod tests {
             battery: "87% charging".to_string(),
             battery_percent: Some(87),
             charging: true,
+            charger: true,
             wifi: "192.168.1.104/24".to_string(),
             wifi_up: true,
             network: "home network".to_string(),

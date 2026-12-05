@@ -2440,6 +2440,7 @@ fn read_status() -> Status {
         time: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_secs()),
         battery_percent: capacity,
         charging: read(BATTERY_STATUS).is_ok_and(|state| state.eq_ignore_ascii_case("charging")),
+        charger: charger_attached(),
         wifi_up: address.is_some(),
         battery,
         data: if mounted { "mounted" } else { "not mounted" }.into(),
