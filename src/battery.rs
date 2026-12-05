@@ -90,8 +90,10 @@ pub struct Monitor {
 
 impl Monitor {
     /// Takes a reading and returns what changed. `empty_percent` is normally
-    /// `EMPTY_PERCENT`; a test image raises it to try the power off.
-    pub fn update(&mut self, reading: &Reading, empty_percent: u32) -> Vec<Event> {
+    /// `EMPTY_PERCENT`; a test image raises it to try the power off. `None` leaves
+    /// only the voltage, for a supply on the battery contacts, where the fuel
+    /// gauge's percentage means nothing.
+    pub fn update(&mut self, reading: &Reading, empty_percent: Option<u32>) -> Vec<Event> {
         let mut events = Vec::new();
         if !reading.is_ready() {
             return events;
@@ -101,7 +103,7 @@ impl Monitor {
             events.push(Event::Changed);
         }
 
-        let low = reading.capacity.is_some_and(|percent| percent <= empty_percent)
+        let low = reading.capacity.zip(empty_percent).is_some_and(|(percent, empty)| percent <= empty)
             || reading.millivolts.is_some_and(|millivolts| millivolts < EMPTY_MILLIVOLTS);
         self.empty_readings = if !reading.charger && low { self.empty_readings + 1 } else { 0 };
         if self.empty_readings == EMPTY_READINGS {
@@ -170,7 +172,7 @@ POWER_SUPPLY_CHARGE_OTG_CONTROL=-1070837040
         assert!(!Reading::parse(&CHARGING.replace("VOLTAGE_NOW=4250000", "VOLTAGE_NOW=0"), true).is_ready());
         assert!(!Reading::parse(&CHARGING.replace("PRESENT=1", "PRESENT=0"), true).is_ready());
         let mut monitor = Monitor::default();
-        assert_eq!(monitor.update(&Reading { present: true, ..Reading::default() }, EMPTY_PERCENT), vec![]);
+        assert_eq!(monitor.update(&Reading { present: true, ..Reading::default() }, Some(EMPTY_PERCENT)), vec![]);
     }
 
     #[test]
@@ -182,37 +184,47 @@ POWER_SUPPLY_CHARGE_OTG_CONTROL=-1070837040
     #[test]
     fn reports_changes_but_not_the_first_reading() {
         let mut monitor = Monitor::default();
-        assert_eq!(monitor.update(&reading(true, "Charging", 50, 4000), EMPTY_PERCENT), vec![]);
-        assert_eq!(monitor.update(&reading(true, "Charging", 51, 4010), EMPTY_PERCENT), vec![]);
-        assert_eq!(monitor.update(&reading(true, "Full", 100, 4350), EMPTY_PERCENT), vec![Event::Changed]);
-        assert_eq!(monitor.update(&reading(false, "Discharging", 100, 4300), EMPTY_PERCENT), vec![Event::Changed]);
+        assert_eq!(monitor.update(&reading(true, "Charging", 50, 4000), Some(EMPTY_PERCENT)), vec![]);
+        assert_eq!(monitor.update(&reading(true, "Charging", 51, 4010), Some(EMPTY_PERCENT)), vec![]);
+        assert_eq!(monitor.update(&reading(true, "Full", 100, 4350), Some(EMPTY_PERCENT)), vec![Event::Changed]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 100, 4300), Some(EMPTY_PERCENT)), vec![Event::Changed]);
         let hot = Reading { health: "Overheat".into(), ..reading(false, "Discharging", 99, 4290) };
-        assert_eq!(monitor.update(&hot, EMPTY_PERCENT), vec![Event::Changed]);
+        assert_eq!(monitor.update(&hot, Some(EMPTY_PERCENT)), vec![Event::Changed]);
     }
 
     #[test]
     fn empty_needs_two_low_readings_on_battery() {
         let mut monitor = Monitor::default();
-        assert_eq!(monitor.update(&reading(false, "Discharging", 3, 3600), EMPTY_PERCENT), vec![]);
-        assert_eq!(monitor.update(&reading(false, "Discharging", 4, 3600), EMPTY_PERCENT), vec![]);
-        assert_eq!(monitor.update(&reading(false, "Discharging", 10, 3390), EMPTY_PERCENT), vec![]);
-        assert_eq!(monitor.update(&reading(false, "Discharging", 10, 3380), EMPTY_PERCENT), vec![Event::Empty]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 3, 3600), Some(EMPTY_PERCENT)), vec![]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 4, 3600), Some(EMPTY_PERCENT)), vec![]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 10, 3390), Some(EMPTY_PERCENT)), vec![]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 10, 3380), Some(EMPTY_PERCENT)), vec![Event::Empty]);
         // Reported once, not on every later reading.
-        assert_eq!(monitor.update(&reading(false, "Discharging", 2, 3370), EMPTY_PERCENT), vec![]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 2, 3370), Some(EMPTY_PERCENT)), vec![]);
     }
 
     #[test]
     fn a_low_battery_on_the_charger_is_not_empty() {
         let mut monitor = Monitor::default();
         for _ in 0..5 {
-            assert_eq!(monitor.update(&reading(true, "Charging", 1, 3300), EMPTY_PERCENT), vec![]);
+            assert_eq!(monitor.update(&reading(true, "Charging", 1, 3300), Some(EMPTY_PERCENT)), vec![]);
         }
+    }
+
+    #[test]
+    fn without_the_percentage_only_the_voltage_counts() {
+        let mut monitor = Monitor::default();
+        for _ in 0..3 {
+            assert_eq!(monitor.update(&reading(false, "Discharging", 0, 4000), None), vec![]);
+        }
+        assert_eq!(monitor.update(&reading(false, "Discharging", 0, 3300), None), vec![]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 0, 3300), None), vec![Event::Empty]);
     }
 
     #[test]
     fn a_test_threshold_makes_any_battery_empty() {
         let mut monitor = Monitor::default();
-        assert_eq!(monitor.update(&reading(false, "Discharging", 96, 4200), 100), vec![]);
-        assert_eq!(monitor.update(&reading(false, "Discharging", 96, 4200), 100), vec![Event::Empty]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 96, 4200), Some(100)), vec![]);
+        assert_eq!(monitor.update(&reading(false, "Discharging", 96, 4200), Some(100)), vec![Event::Empty]);
     }
 }

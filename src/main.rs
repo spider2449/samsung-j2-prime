@@ -10,6 +10,8 @@ mod alpine;
 mod audio;
 #[cfg(any(target_os = "linux", test))]
 mod battery;
+#[cfg(any(target_os = "linux", test))]
+mod supply;
 #[cfg(target_os = "linux")]
 mod camera;
 #[cfg(any(target_os = "linux", test))]

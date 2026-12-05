@@ -171,6 +171,7 @@ CONSOLE, LEVEL and POWER open the other pages:
 - CONSOLE is a terminal with Alpine's shell; see "Console page" below.
 - LEVEL is a spirit level from the accelerometer; see "Level".
 - POWER has RESTART and POWER OFF. With USB attached, power off ends in charger mode.
+  Under them a button steps through the supply modes; see "Power supply modes".
 
 Restarting, powering off and forgetting each ask first, with the confirming button
 placed apart from the first one, so that a double tap cannot confirm by accident. A
@@ -368,6 +369,45 @@ Tested on 2026-11-29: the normal image logged
 | `J2_EMPTY_PERCENT=100`, USB attached | No power off, as intended |
 | The same image, USB unplugged | Logged `94% Discharging ... charger removed` at 305.9 s, then `battery empty, powering off` at 365.9 s, and powered off. Both lines were in `/data/j2/log/init.log` afterwards |
 | USB plugged in again, power key held | Charger mode, then `leaving charger mode, restarting`, then a normal boot |
+
+### Power supply modes
+
+For a phone left on USB or wired to a supply. `power` on the console, or the
+button on the panel's POWER page, sets one; it is kept in `/data/j2/power-supply`
+and the battery default stands until /data is mounted.
+
+| Mode | What it does |
+|---|---|
+| `battery` | Stock: the charger fills the battery to the driver's 4340 mV |
+| `limit [MV]` | The charger's float voltage becomes MV (4010 to 4340, default 4100), so the battery stays there and USB runs the phone. Power on USB starts the phone |
+| `direct` | For a supply on the battery contacts or a dummy battery: only a voltage below 3400 mV powers off, the percentage is ignored. Power on USB starts the phone |
+
+"Starts the phone" means charger mode restarts into a normal start 3 s after the
+setting is read, as holding the power key does. A supply on the battery contacts
+alone does not start the phone; that still takes the power key.
+
+Why the float voltage: the S2MU005 here is revision 3 (`s2mu005_i2c_probe : ver=0x3`
+in the kernel log), and Samsung's driver says revisions below 4 have no buck-only
+mode. Every way the driver stops charging runs the phone from the battery, measured
+on 2026-12-05 with USB attached:
+
+| Setting | Battery current |
+|---|---|
+| `store_mode` 1 (stops at 70%, starts again at 60%) | -150 mA. Writing 0 does not clear it; only a restart does |
+| `batt_slate_mode` 1 | -154 mA, `online` reads 1 (no cable) |
+| `batt_tune_float_voltage` 4050, battery at 4.24 V | -185 mA until the battery falls to the float voltage |
+| `batt_tune_float_voltage` 4200, battery at 4.15 V | Charged to 4.20 V, then -11 to +19 mA for minutes, status `Charging`, never `Full` |
+
+So a limit below the battery's voltage first runs the phone from the battery, about
+an hour per 0.1 V at the idle current, and then holds. Writing
+`batt_tune_float_voltage` sets the charger and still answers EINVAL; reading it
+shows the driver's own 4340 mV, not what was written. The driver sets 4340 mV again
+on its own (each restart, and possibly a cable change), so the init writes the mode's
+value whenever the charger comes or goes and every 10 minutes. Verified from flash
+on 2026-12-05: `power limit 4100` logged `power: supply limit 4100, float 4100 mV`
+and the kernel `s2mu005_set_regulation_voltage: float_voltage 4100`; the battery
+then ran the phone at -238 mA from 4.156 V. Not yet tried: charger mode starting the
+phone, and `direct` without a battery.
 
 ## Wi-Fi
 

@@ -44,6 +44,9 @@ const FIRST_ACTION: Rect = Rect { x: 60, y: 220, width: WIDTH - 120, height: 96 
 const SECOND_ACTION: Rect = Rect { x: 60, y: 360, width: WIDTH - 120, height: 96 };
 // Below both of the above, so that a double tap on one cannot press this.
 const CONFIRM_ACTION: Rect = Rect { x: 60, y: 520, width: WIDTH - 120, height: 96 };
+/// The power page's supply button, under RESTART and POWER OFF, and its note.
+const SUPPLY_ACTION: Rect = Rect { x: 60, y: 560, width: WIDTH - 120, height: 96 };
+const SUPPLY_NOTE_Y: u32 = 690;
 const MESSAGE_Y: u32 = 90;
 const NETWORK_ROWS: usize = 8;
 const NETWORK_ROW_TOP: u32 = 124;
@@ -125,6 +128,8 @@ pub enum Request {
     Gpu(usize),
     /// Records a few seconds from the microphone, then plays them back.
     Echo { headset_microphone: bool, output: Output, volume: u8 },
+    /// Sets how the phone takes its power, and keeps that choice.
+    Supply(crate::supply::Mode),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -222,6 +227,8 @@ enum Press {
     OpenGpu,
     /// Draws the next, deeper view.
     GpuNext,
+    /// Steps to the next power supply mode.
+    NextSupply,
 }
 
 struct Button {
@@ -296,6 +303,8 @@ pub struct Ui {
     /// The GPU page's view, and the picture drawn for it.
     gpu_view: usize,
     gpu_image: Option<photo::Rgb>,
+    /// How the phone takes its power, as last set.
+    supply: crate::supply::Mode,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -337,6 +346,7 @@ impl Default for Ui {
             gps: crate::gps::Status::default(),
             gpu_view: 0,
             gpu_image: None,
+            supply: crate::supply::Mode::default(),
         }
     }
 }
@@ -381,6 +391,10 @@ impl Ui {
 
     pub fn set_gpu_image(&mut self, image: photo::Rgb) {
         self.gpu_image = Some(image);
+    }
+
+    pub fn set_supply(&mut self, mode: crate::supply::Mode) {
+        self.supply = mode;
     }
 
     pub fn set_gps(&mut self, status: crate::gps::Status) {
@@ -725,6 +739,11 @@ impl Ui {
                 return Some(Request::Bluetooth(false));
             }
             Press::Home => self.page = Page::Home,
+            Press::NextSupply => {
+                let next = self.supply.next();
+                self.message = "Setting the supply...".to_string();
+                return Some(Request::Supply(next));
+            }
             Press::AskRestart => self.page = Page::ConfirmRestart,
             Press::AskPowerOff => self.page = Page::ConfirmPowerOff,
             Press::Restart => {
@@ -924,6 +943,7 @@ impl Ui {
             Page::Power => vec![
                 Button::new(FIRST_ACTION, "RESTART", Press::AskRestart),
                 Button::new(SECOND_ACTION, "POWER OFF", Press::AskPowerOff).danger(),
+                Button::new(SUPPLY_ACTION, &self.supply.label(), Press::NextSupply),
                 Button::new(BOTTOM_ROW, "BACK", Press::Home),
             ],
             Page::ConfirmRestart => vec![
@@ -1088,14 +1108,32 @@ impl Ui {
         match self.page {
             // The status page, above the buttons.
             Page::Home => screen::draw(canvas, WIDTH, HOME_FIRST_ROW.y - MARGIN, status),
-            Page::Power => title(canvas, "POWER"),
+            Page::Power => {
+                title(canvas, "POWER");
+                let note: &[&str] = match self.supply {
+                    crate::supply::Mode::Battery => &["Charges to full.", "Tap to change."],
+                    crate::supply::Mode::Limit(_) => {
+                        &["Battery held here,", "USB runs the phone.", "USB power starts it."]
+                    }
+                    crate::supply::Mode::Direct => {
+                        &["Supply on battery", "contacts: off only at", "low voltage."]
+                    }
+                };
+                for (index, line) in note.iter().enumerate() {
+                    canvas.draw_text(MARGIN, SUPPLY_NOTE_Y + index as u32 * 40, TEXT_MEDIUM, line, FOREGROUND);
+                }
+            }
             Page::ConfirmRestart => {
                 title(canvas, "RESTART?");
                 say(canvas, &["SSH will drop for", "about 30 seconds."]);
             }
             Page::ConfirmPowerOff => {
                 title(canvas, "POWER OFF?");
-                say(canvas, &["With USB attached it", "starts again, only", "to charge."]);
+                if self.supply.starts_on_power() {
+                    say(canvas, &["With USB attached it", "starts again, as the", "supply mode says."]);
+                } else {
+                    say(canvas, &["With USB attached it", "starts again, only", "to charge."]);
+                }
             }
             Page::ConfirmForget => {
                 title(canvas, "FORGET WI-FI?");
@@ -1657,6 +1695,20 @@ mod tests {
         tap_button(&mut ui, Press::OpenPower);
         tap_button(&mut ui, Press::AskRestart);
         assert!(matches!(tap_button(&mut ui, Press::Restart), Some(Request::Restart)));
+    }
+
+    #[test]
+    fn the_power_page_steps_through_supply_modes() {
+        use crate::supply::Mode;
+        let mut ui = Ui::default();
+        tap_button(&mut ui, Press::OpenPower);
+        let Some(Request::Supply(mode)) = tap_button(&mut ui, Press::NextSupply) else { panic!("no request") };
+        assert_eq!(mode, Mode::Limit(crate::supply::DEFAULT_LIMIT_MILLIVOLTS));
+        // The button shows the mode only once the init has set it.
+        assert!(ui.buttons().iter().any(|button| button.label == "BATTERY"));
+        ui.set_supply(mode);
+        assert!(ui.buttons().iter().any(|button| button.label == "LIMIT 4.10 V"));
+        assert!(matches!(tap_button(&mut ui, Press::NextSupply), Some(Request::Supply(Mode::Direct))));
     }
 
     #[test]

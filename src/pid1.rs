@@ -16,6 +16,7 @@ use crate::battery;
 use crate::bluetooth;
 use crate::camera;
 use crate::charger;
+use crate::supply;
 use crate::display::Canvas;
 use crate::fb::Framebuffer;
 use crate::input::{self, Action, PowerKey, Touch, EVENT_LEN};
@@ -236,6 +237,16 @@ const POWER_CHECK_EARLY: Duration = Duration::from_secs(5);
 const POWER_LOG_INTERVAL: Duration = Duration::from_secs(15 * 60);
 // A test image raises the empty threshold, to try the power off on a full battery.
 const EMPTY_PERCENT_TEST: Option<&str> = option_env!("J2_EMPTY_PERCENT");
+/// How the phone takes its power, as `supply::Mode::setting` writes it.
+const SUPPLY_SETTING: &str = "/data/j2/power-supply";
+/// Shows the driver's own float voltage; a write sets the charger's.
+const FLOAT_VOLTAGE: &str = "/sys/class/power_supply/battery/batt_tune_float_voltage";
+/// The driver can set its own float voltage again, such as when USB comes back, so
+/// it is written this often as well as on each change.
+const SUPPLY_REFRESH: Duration = Duration::from_secs(600);
+/// Charger mode waits this long before starting the phone, so that the log shows
+/// what happens.
+const SUPPLY_START_DELAY: Duration = Duration::from_secs(3);
 // A slow or silent client is dropped after this, because requests are served one at
 // a time.
 const WEB_TIMEOUT: Duration = Duration::from_secs(5);
@@ -273,6 +284,49 @@ static BLUETOOTH: Mutex<BluetoothState> =
 
 fn bluetooth_state() -> MutexGuard<'static, BluetoothState> {
     BLUETOOTH.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How the phone takes its power. Battery until the setting is read from /data.
+static SUPPLY: Mutex<supply::Mode> = Mutex::new(supply::Mode::Battery);
+
+fn supply_mode() -> supply::Mode {
+    *SUPPLY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reads the saved mode, once /data is mounted. A missing setting is battery.
+fn load_supply() -> supply::Mode {
+    let mode = fs::read_to_string(SUPPLY_SETTING).ok().and_then(|text| supply::Mode::parse(&text)).unwrap_or_default();
+    *SUPPLY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+    send_to_panel(PanelInput::Supply(mode));
+    mode
+}
+
+/// Gives the charger the mode's float voltage.
+fn apply_supply(mode: supply::Mode) -> io::Result<u32> {
+    let stock = supply::parse_stock(&fs::read_to_string(FLOAT_VOLTAGE)?);
+    let millivolts = mode.float_millivolts(stock);
+    match fs::write(FLOAT_VOLTAGE, millivolts.to_string()) {
+        // The driver sets the voltage and then still answers EINVAL.
+        Err(err) if err.kind() != io::ErrorKind::InvalidInput => Err(err),
+        _ => Ok(millivolts),
+    }
+}
+
+/// Sets and keeps the mode, or with `None` describes it.
+fn set_supply(mode: Option<supply::Mode>) -> io::Result<String> {
+    let Some(mode) = mode else {
+        return Ok(supply_mode().describe());
+    };
+    if !crate::network::DATA_READY.load(Ordering::Acquire) {
+        return Err(io::Error::other("/data is not mounted, so the mode cannot be kept"));
+    }
+    fs::create_dir_all(SETTINGS_DIR)?;
+    fs::write(SUPPLY_SETTING, format!("{}\n", mode.setting()))?;
+    *SUPPLY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+    send_to_panel(PanelInput::Supply(mode));
+    let millivolts = apply_supply(mode)?;
+    log(&format!("power: supply {}, float {millivolts} mV", mode.setting()));
+    Ok(mode.describe())
 }
 
 /// Serves the web status page, one request at a time.
@@ -771,6 +825,8 @@ enum PanelInput {
     Gps(crate::gps::Status),
     /// A picture the GPU drew.
     GpuImage(crate::photo::Rgb),
+    /// How the phone takes its power, once read or set.
+    Supply(crate::supply::Mode),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1430,6 +1486,7 @@ fn run_status_screen() -> io::Result<()> {
                     }
                     PanelInput::Radio(status) => panel.set_radio(status),
                     PanelInput::Gps(status) => panel.set_gps(status),
+                    PanelInput::Supply(mode) => panel.set_supply(mode),
                     PanelInput::GpuImage(image) => {
                         last_use = Instant::now();
                         panel.set_gpu_image(image);
@@ -1624,6 +1681,10 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
                     Err(err) => say(format!("Recording failed: {err}")),
                 }
             }
+            Request::Supply(mode) => match set_supply(Some(mode)) {
+                Ok(_) => say(format!("Supply: {}", mode.setting())),
+                Err(err) => say(format!("Supply failed: {err}")),
+            },
             Request::Bluetooth(on) => match KernelPlatform.bluetooth(Some(on)) {
                 Ok(report) => say(report.lines().next().unwrap_or_default().to_string()),
                 Err(err) => say(format!("Bluetooth failed: {err}")),
@@ -1664,6 +1725,16 @@ fn set_screen(on: bool) {
     }
 }
 
+/// In charger mode, with a supply mode that keeps the phone running, starts the
+/// phone as the power key would. Waits a little, so a start loop stays visible in
+/// the log and the console can still be reached.
+fn start_from_charger_mode() {
+    log("charger mode: the supply mode starts the phone on USB power, restarting");
+    thread::sleep(SUPPLY_START_DELAY);
+    let err = KernelPlatform.reboot(None);
+    log(&format!("restart failed: {err}"));
+}
+
 /// In charger mode, powers off once the charger is unplugged, because otherwise the
 /// phone would run on its battery while looking off.
 fn charger_service() {
@@ -1693,8 +1764,29 @@ fn power_service() {
     }
     let mut monitor = battery::Monitor::default();
     let mut next_log = Duration::ZERO;
+    let mut supply_loaded = false;
+    // The charger state when the float voltage was last written, and when.
+    let mut supply_applied: Option<(bool, Duration)> = None;
     loop {
         heartbeat(Service::Power);
+        if !supply_loaded && crate::network::DATA_READY.load(Ordering::Acquire) {
+            supply_loaded = true;
+            let mode = load_supply();
+            log(&format!("power: supply {}", mode.setting()));
+            if mode.starts_on_power() && CHARGING_ONLY.load(Ordering::Acquire) {
+                thread::spawn(start_from_charger_mode);
+            }
+        }
+        let attached = charger_attached();
+        let due = supply_applied.is_none_or(|(was_attached, at)| was_attached != attached || since_start() >= at + SUPPLY_REFRESH);
+        // Before the setting is read, the driver's own voltage stands.
+        if supply_loaded && due {
+            supply_applied = Some((attached, since_start()));
+            if let Err(err) = apply_supply(supply_mode()) {
+                log(&format!("power: float voltage: {err}"));
+            }
+        }
+        let empty_percent = supply_mode().trusts_percent().then_some(empty_percent);
         let reading = match fs::read_to_string(BATTERY_UEVENT) {
             Ok(text) => battery::Reading::parse(&text, charger_attached()),
             Err(err) => {
@@ -2298,6 +2390,10 @@ impl Platform for KernelPlatform {
 
     fn gps(&self, command: crate::gps::Command) -> io::Result<String> {
         gps_command(command).map(|status| status.text())
+    }
+
+    fn power_supply(&self, mode: Option<supply::Mode>) -> io::Result<String> {
+        set_supply(mode)
     }
 
     fn radio(&self, command: crate::fm::Command) -> io::Result<String> {

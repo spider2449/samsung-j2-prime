@@ -55,6 +55,12 @@ const HELP: &str = "commands:
                         the first fix takes a minute or more outdoors
   ui tap X Y            act as if the screen were touched at X Y
   ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
+  power                 how the phone takes its power
+  power battery         charge to full, as stock
+  power limit [MV]      hold the battery at MV (4010 to 4340, default 4100)
+                        and run from USB; power on USB starts the phone
+  power direct          run from a supply on the battery contacts: off only
+                        at a low voltage; power on USB starts the phone
   reboot [TARGET]       restart; TARGET download or recovery
   poweroff              power off
 ";
@@ -107,6 +113,9 @@ pub trait Platform {
     fn gps(&self, command: crate::gps::Command) -> io::Result<String>;
     /// Runs a radio command and describes the radio after it.
     fn radio(&self, command: crate::fm::Command) -> io::Result<String>;
+    /// Sets how the phone takes its power and keeps that, or with `None`
+    /// describes it.
+    fn power_supply(&self, mode: Option<crate::supply::Mode>) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -235,6 +244,10 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
             _ => writeln!(out, "usage: web password [NEW|off]"),
         },
         ("modem", "") => report(out, platform.modem()),
+        ("power", args) => match crate::supply::parse_command(args) {
+            Ok(mode) => report(out, platform.power_supply(mode)),
+            Err(usage) => writeln!(out, "{usage}"),
+        },
         ("gpu", args) => match args.trim() {
             "" => report(out, platform.gpu(0)),
             step => match step.parse::<usize>() {
@@ -419,9 +432,22 @@ mod tests {
             Ok("modem ready".to_string())
         }
 
+        fn power_supply(&self, mode: Option<crate::supply::Mode>) -> io::Result<String> {
+            Ok(format!("supply {mode:?}"))
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
+    }
+
+    #[test]
+    fn power_commands_reach_the_platform() {
+        let fake = Fake::default();
+        assert!(session("power\n", &fake).contains("supply None"));
+        assert!(session("power limit 4050\n", &fake).contains("supply Some(Limit(4050))"));
+        assert!(session("power direct\n", &fake).contains("supply Some(Direct)"));
+        assert!(session("power limit 3000\n", &fake).contains("usage: power"));
     }
 
     #[test]
