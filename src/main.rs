@@ -29,6 +29,8 @@ mod devices;
 mod display;
 #[cfg(target_os = "linux")]
 mod fb;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod fm;
 #[cfg(any(target_os = "linux", test))]
 mod input;
 #[cfg(any(target_os = "linux", test))]

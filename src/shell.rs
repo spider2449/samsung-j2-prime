@@ -44,6 +44,10 @@ const HELP: &str = "commands:
   web password NEW|off  set the password for the web cameras (10 to 64
                         printable characters, no spaces), or turn them off
   {DEVICES}
+  fm                    the FM radio's state
+  fm on [MHZ] | off     the radio, at MHZ or the last frequency; the
+                        headset cable is its antenna
+  fm tune MHZ | seek up|down | output speaker|headset
   ui tap X Y            act as if the screen were touched at X Y
   ui drag X1 Y1 X2 Y2   act as if a finger moved from one point to another
   reboot [TARGET]       restart; TARGET download or recovery
@@ -90,6 +94,8 @@ pub trait Platform {
     fn web_password(&self, password: Option<&str>) -> io::Result<String>;
     /// Runs a hardware command: the vibrator, torch, sensors, sound or SD card.
     fn hardware(&self, command: crate::devices::Command) -> io::Result<String>;
+    /// Runs a radio command and describes the radio after it.
+    fn radio(&self, command: crate::fm::Command) -> io::Result<String>;
 }
 
 /// Serves commands until input ends.
@@ -216,6 +222,10 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
             ["password"] => report(out, platform.web_password(None)),
             ["password", password] => report(out, platform.web_password(Some(password))),
             _ => writeln!(out, "usage: web password [NEW|off]"),
+        },
+        ("fm", args) => match crate::fm::parse_command(&args.split_whitespace().collect::<Vec<_>>()) {
+            Some(command) => report(out, platform.radio(command)),
+            None => writeln!(out, "{}", crate::fm::USAGE),
         },
         (name, args) if crate::devices::parse_command(name, args).is_some() => {
             match crate::devices::parse_command(name, args) {
@@ -370,6 +380,10 @@ mod tests {
             Ok(format!("hardware {command:?}"))
         }
 
+        fn radio(&self, command: crate::fm::Command) -> io::Result<String> {
+            Ok(format!("radio {command:?}"))
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
@@ -378,12 +392,11 @@ mod tests {
     #[test]
     fn hardware_commands_reach_the_platform() {
         let fake = Fake::default();
-        assert!(session("vibrate 200
-", &fake).contains("hardware Vibrate(200)"));
-        assert!(session("torch maybe
-", &fake).contains("usage: torch [front] on|off"));
-        assert!(session("help
-", &fake).contains("sdcard"));
+        assert!(session("vibrate 200\n", &fake).contains("hardware Vibrate(200)"));
+        assert!(session("torch maybe\n", &fake).contains("usage: torch [front] on|off"));
+        assert!(session("help\n", &fake).contains("sdcard"));
+        assert!(session("fm on 98.9\n", &fake).contains("radio On(Some(9890))"));
+        assert!(session("fm sideways\n", &fake).contains("usage: fm"));
     }
 
     #[test]

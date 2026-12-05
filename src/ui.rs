@@ -116,6 +116,8 @@ pub enum Request {
     Devices(bool),
     /// Runs a hardware command, such as the vibrator or a chime.
     Hardware(devices::Command),
+    /// A command for the FM radio.
+    Radio(crate::fm::Command),
     /// Records a few seconds from the microphone, then plays them back.
     Echo { headset_microphone: bool, output: Output, volume: u8 },
 }
@@ -151,6 +153,7 @@ enum Page {
     Console,
     Level,
     Devices,
+    Radio,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -200,6 +203,13 @@ enum Press {
     Chime,
     Earpiece,
     Echo,
+    OpenRadio,
+    RadioPower,
+    /// A channel up (true) or down.
+    RadioStep(bool),
+    /// The next station up or down.
+    RadioSeek(bool),
+    RadioOutput,
 }
 
 struct Button {
@@ -267,6 +277,8 @@ pub struct Ui {
     last_key: Option<&'static str>,
     torch: Torch,
     volume: u8,
+    /// The radio's state, as last reported.
+    radio: crate::fm::Status,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -304,6 +316,7 @@ impl Default for Ui {
             last_key: None,
             torch: Torch::Off,
             volume: START_VOLUME,
+            radio: crate::fm::Status::default(),
         }
     }
 }
@@ -337,6 +350,14 @@ impl Ui {
         self.devices = snapshot;
     }
 
+    pub fn set_radio(&mut self, status: crate::fm::Status) {
+        self.radio = status;
+    }
+
+    pub fn volume(&self) -> u8 {
+        self.volume
+    }
+
     /// A key besides power was pressed. Volume keys set the volume, and home goes
     /// to the home page, which may stop what the page left had running.
     pub fn key(&mut self, code: u16) -> Option<Request> {
@@ -350,7 +371,8 @@ impl Ui {
                 if self.page != Page::Home {
                     self.message = format!("Volume {}/{VOLUME_STEPS}", self.volume);
                 }
-                None
+                // The radio plays on with its own sound path.
+                self.radio.frequency.map(|_| Request::Radio(crate::fm::Command::Volume(self.volume)))
             }
             KeyAction::Home if self.page != Page::Home => {
                 // Nothing pressed on the page that is left.
@@ -557,6 +579,24 @@ impl Ui {
                 self.reading = None;
                 return Some(Request::Level(true));
             }
+            Press::OpenRadio => {
+                self.page = Page::Radio;
+                return Some(Request::Radio(crate::fm::Command::Status));
+            }
+            Press::RadioPower => {
+                let command = if self.radio.frequency.is_some() { crate::fm::Command::Off } else { crate::fm::Command::On(None) };
+                self.message = "...".to_string();
+                return Some(Request::Radio(command));
+            }
+            Press::RadioStep(up) => return Some(Request::Radio(crate::fm::Command::Step(up))),
+            Press::RadioSeek(up) => {
+                self.message = "Seeking...".to_string();
+                return Some(Request::Radio(crate::fm::Command::Seek(up)));
+            }
+            Press::RadioOutput => {
+                let output = if self.radio.output == Some(Output::Speaker) { Output::Headset } else { Output::Speaker };
+                return Some(Request::Radio(crate::fm::Command::Output(output)));
+            }
             Press::OpenDevices => {
                 self.page = Page::Devices;
                 return Some(Request::Devices(true));
@@ -735,6 +775,7 @@ impl Ui {
                 ("CONSOLE", Press::OpenConsole),
                 ("LEVEL", Press::OpenLevel),
                 ("DEVICES", Press::OpenDevices),
+                ("RADIO", Press::OpenRadio),
                 ("POWER", Press::OpenPower),
             ]
             .into_iter()
@@ -744,6 +785,29 @@ impl Ui {
                 Button::new(split(row, 3, index as u32 % 3), label, press)
             })
             .collect(),
+            Page::Radio => {
+                let on = self.radio.frequency.is_some();
+                let mut power = Button::new(split(BOTTOM_ROW, 3, 0), if on { "OFF" } else { "ON" }, Press::RadioPower);
+                if on {
+                    power.color = DANGER;
+                }
+                let output = match self.radio.output {
+                    Some(Output::Speaker) => "HEADSET",
+                    _ => "SPEAKER",
+                };
+                let mut buttons = vec![power];
+                if on {
+                    buttons.extend([
+                        Button::new(split(HOME_UPPER_ROW, 4, 0), "<<", Press::RadioSeek(false)),
+                        Button::new(split(HOME_UPPER_ROW, 4, 1), "<", Press::RadioStep(false)),
+                        Button::new(split(HOME_UPPER_ROW, 4, 2), ">", Press::RadioStep(true)),
+                        Button::new(split(HOME_UPPER_ROW, 4, 3), ">>", Press::RadioSeek(true)),
+                        Button::new(split(BOTTOM_ROW, 3, 1), output, Press::RadioOutput),
+                    ]);
+                }
+                buttons.push(Button::new(split(BOTTOM_ROW, 3, 2), "BACK", Press::Home));
+                buttons
+            }
             Page::Devices => {
                 let label = match self.torch {
                     Torch::Off => "TORCH",
@@ -971,6 +1035,7 @@ impl Ui {
             Page::Console => self.render_console(canvas),
             Page::Level => self.render_level(canvas),
             Page::Devices => self.render_devices(canvas),
+            Page::Radio => self.render_radio(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -1111,6 +1176,28 @@ impl Ui {
         }
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 100, TEXT_SMALL, "Degrees. The bubble goes to the", MUTED);
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 124, TEXT_SMALL, "raised side.", MUTED);
+    }
+
+    fn render_radio(&self, canvas: &mut Canvas) {
+        title(canvas, "FM RADIO");
+        let Some(frequency) = self.radio.frequency else {
+            canvas.draw_text(MARGIN, 200, TEXT_MEDIUM, "Off.", FOREGROUND);
+            canvas.draw_text(MARGIN, 260, TEXT_SMALL, "Plug in a headset first: its cable is", MUTED);
+            canvas.draw_text(MARGIN, 286, TEXT_SMALL, "the antenna. The radio plays on with", MUTED);
+            canvas.draw_text(MARGIN, 312, TEXT_SMALL, "the screen off.", MUTED);
+            return;
+        };
+        // The frequency large, centred, with MHz under it.
+        let number = format!("{}.{}", frequency / 100, frequency % 100 / 10);
+        let scale = 12;
+        let width = number.len() as u32 * CHAR_WIDTH * scale;
+        canvas.draw_text((WIDTH - width) / 2, 220, scale, &number, ACCENT);
+        canvas.draw_text((WIDTH - 3 * CHAR_WIDTH * TEXT_MEDIUM) / 2, 330, TEXT_MEDIUM, "MHz", MUTED);
+        let signal = self.radio.rssi.map_or_else(|| "signal ?".to_string(), |rssi| format!("signal {rssi} dBm"));
+        canvas.draw_text(MARGIN, 440, TEXT_MEDIUM, &signal, FOREGROUND);
+        let output = self.radio.output.map_or("", Output::name);
+        canvas.draw_text(MARGIN, 490, TEXT_MEDIUM, &format!("on the {output}"), FOREGROUND);
+        canvas.draw_text(MARGIN, 540, TEXT_MEDIUM, &format!("volume {} of {VOLUME_STEPS}", self.volume), FOREGROUND);
     }
 
     fn render_devices(&self, canvas: &mut Canvas) {
@@ -1282,6 +1369,23 @@ mod tests {
     }
 
     #[test]
+    fn the_radio_page_follows_the_radio() {
+        use crate::fm::{Command, Status};
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenRadio), Some(Request::Radio(Command::Status))));
+        // Off: only ON and BACK.
+        assert_eq!(ui.buttons().len(), 2);
+        assert!(matches!(tap_button(&mut ui, Press::RadioPower), Some(Request::Radio(Command::On(None)))));
+        assert!(ui.key(115).is_none());
+        ui.set_radio(Status { frequency: Some(9890), rssi: Some(-70), output: Some(Output::Speaker) });
+        assert!(matches!(tap_button(&mut ui, Press::RadioSeek(true)), Some(Request::Radio(Command::Seek(true)))));
+        assert!(matches!(tap_button(&mut ui, Press::RadioOutput), Some(Request::Radio(Command::Output(Output::Headset)))));
+        // While it plays, the volume keys reach it.
+        assert!(matches!(ui.key(114), Some(Request::Radio(Command::Volume(_)))));
+        assert!(matches!(tap_button(&mut ui, Press::RadioPower), Some(Request::Radio(Command::Off))));
+    }
+
+    #[test]
     fn volume_keys_set_the_volume_within_its_range() {
         let mut ui = Ui::default();
         for _ in 0..20 {
@@ -1336,7 +1440,8 @@ mod tests {
         });
         ui.last_key = Some("VOLUME UP");
         let status = Status { log: (0..100).map(|n| format!("line {n}")).collect(), ..Status::default() };
-        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices")] {
+        ui.radio = crate::fm::Status { frequency: Some(10170), rssi: Some(-71), output: Some(Output::Headset) };
+        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices"), (Page::Radio, "radio")] {
             ui.page = page;
             ui.render(&mut canvas, &status);
             let bytes = (format.bits_per_pixel / 8) as usize;
@@ -1590,6 +1695,7 @@ mod tests {
             Page::Console,
             Page::Level,
             Page::Devices,
+            Page::Radio,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -1619,7 +1725,7 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices, Page::Radio] {
             ui.page = page;
             for console_keys in [true, false] {
                 ui.console_keys = console_keys;

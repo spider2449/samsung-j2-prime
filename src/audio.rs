@@ -13,6 +13,8 @@
 
 /// Playback on `I2S0DL1_PLayback`, which stock Android uses for every output.
 pub const PLAYBACK_DEVICE: u32 = 8;
+/// `FM_I2S_Playback`: prepared, it carries the FM tuner's I2S input to the outputs.
+pub const FM_DEVICE: u32 = 21;
 /// Capture on `MultiMedia1_Capture`.
 pub const CAPTURE_DEVICE: u32 = 1;
 pub const RATE: u32 = 48000;
@@ -469,6 +471,42 @@ mod device {
         }
         drop(pcm);
         result
+    }
+
+    /// An output held on, for sound that does not pass through this process: the
+    /// FM radio's. A PCM device is opened and prepared but never written, which
+    /// routes the hardware's own input. Dropping it turns the output off.
+    pub struct Route {
+        mixer: Mixer,
+        output: Output,
+        // Closed after the amplifiers are off, in `drop`.
+        pcm: Option<Pcm>,
+    }
+
+    impl Route {
+        pub fn start(output: Output, settings: &[(&str, u32)], device: u32) -> io::Result<Self> {
+            let mixer = Mixer::open()?;
+            mixer.set_all(settings)?;
+            let pcm = Pcm::open(device, true, FORMAT_S16_LE)?;
+            for name in output.amplifiers() {
+                mixer.set(name, 1)?;
+            }
+            mixer.set_all(&output.gain(VOLUME_STEPS))?;
+            Ok(Route { mixer, output, pcm: Some(pcm) })
+        }
+
+        pub fn set(&self, name: &str, value: u32) -> io::Result<()> {
+            self.mixer.set(name, value)
+        }
+    }
+
+    impl Drop for Route {
+        fn drop(&mut self) {
+            for name in self.output.amplifiers() {
+                let _ = self.mixer.set(name, 0);
+            }
+            self.pcm.take();
+        }
     }
 
     /// Records `duration` from `input`, as mono samples: the left channel, where

@@ -864,6 +864,31 @@ its own notes (660, 880, 1320 Hz) at -39 to -53 dB, at volume 1 about 25 dB lowe
 against -60 dB of quiet. `record 3` of the room: peak -6 dB. Earpiece, headset
 output, headset microphone and its button were checked by ear and hand.
 
+## FM radio
+
+The RADIO page and the `fm` console commands (`src/fm.rs`) play FM through the
+MT6627 tuner in the combo chip (WMT chip id 0x321), which is up once Wi-Fi has
+started the combo chip. The headset cable is the antenna: without a headset the
+signal read -109 to -114 dBm, with one -70 to -87 dBm, and stations were heard.
+
+- `/dev/fm` (225:0) takes MediaTek's ioctls (`fm_ioctl.h`, `fm_main.h` in a public
+  MT6735 3.18 kernel tree), type 0xF5, each with a pointer: GETCHIPID (10),
+  POWERUP (0) and TUNE (2) with `struct fm_tune_parm` (band 1 = 87.5-108 MHz,
+  spacing 1 = 100 kHz, frequency in 10 kHz units), MUTE (6), GETRSSI (7),
+  POWERDOWN (1). These match the request numbers Android's FM service logged.
+- Power-up loads `/etc/firmware/mt6627/mt6627_fm_v*_patch.bin`, resolved from the
+  caller's root: run from the Alpine chroot it failed, and left the driver
+  "already powered on" until its own recovery after a tune timeout.
+- The old SEEK (3) is refused with EPERM. Seeking steps channel by channel with
+  SOFT_MUTE_TUNE (63), as Android's FM app scans: `struct fm_softmute_tune_t` is
+  12 bytes, because its `fm_bool` is an enum. A seek took 0.1 to 0.5 s between
+  stations, 8 s around the whole band.
+- Sound: as Android did, `Audio FM I2S Volume` (0x10000 is unity) is set, PCM 21
+  (`FM_I2S_Playback`) is opened and prepared but never written, which routes the
+  tuner's I2S input to the outputs, then the amplifiers go on. The volume keys set
+  the I2S volume, 3 dB a step like other sounds. The radio plays on with the
+  screen off.
+
 ## Hardware not yet used
 
 Found on 2026-11-29 from the running init, read-only (`/sys`, `/proc`, the device
@@ -883,7 +908,7 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | Vibrator | `timed_output/vibrator` (`sec_vib`) | Works (see Devices page) |
 | Keys | `mtk-kpd`, `gpio_keys` | Volume and home work (see Devices page) |
 | GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | |
-| FM radio | `fm` driver | Uses the headset cable as its antenna |
+| FM radio | `fm` driver | Works, with the headset cable as its antenna (see FM radio) |
 | microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Mounted on /mnt/sdcard when inserted (see Devices page) |
 | Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd`, `rild` | No SIM here |
 | GPU | `mali0` | Needs the stock blob |

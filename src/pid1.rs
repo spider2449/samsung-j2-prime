@@ -751,6 +751,8 @@ enum PanelInput {
     Key(u16),
     /// Readings for the devices page.
     Devices(crate::devices::Snapshot),
+    /// The radio's state after a command.
+    Radio(crate::fm::Status),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1403,7 +1405,9 @@ fn run_status_screen() -> io::Result<()> {
                         if let Some(request) = panel.key(code) {
                             work.route(&mut panel, request);
                         }
+                        VOLUME.store(panel.volume(), Ordering::Release);
                     }
+                    PanelInput::Radio(status) => panel.set_radio(status),
                     PanelInput::Devices(snapshot) => {
                         if work.devices.is_some() {
                             panel.set_devices(snapshot);
@@ -1558,6 +1562,13 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
             Request::Hardware(command) => match hardware_command(command) {
                 Ok(text) => say(capitalize(&text)),
                 Err(err) => say(format!("Failed: {err}")),
+            },
+            Request::Radio(command) => match radio_command(command) {
+                Ok(status) => {
+                    say(status.text());
+                    send_to_panel(PanelInput::Radio(status));
+                }
+                Err(err) => say(format!("Radio: {err}")),
             },
             Request::Echo { headset_microphone, output, volume } => {
                 let input = if headset_microphone { crate::audio::Input::Headset } else { crate::audio::Input::Main };
@@ -1716,6 +1727,15 @@ fn run_power_key() -> io::Result<()> {
             None => {}
         }
     }
+}
+
+/// The volume the panel shows, for sounds started from the console too.
+static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::audio::DEFAULT_VOLUME);
+
+/// Runs a radio command at the panel's volume, on the headset when one is in.
+fn radio_command(command: crate::fm::Command) -> io::Result<crate::fm::Status> {
+    let output = if crate::devices::headset().is_some() { crate::audio::Output::Headset } else { crate::audio::Output::Speaker };
+    crate::fm::command(command, VOLUME.load(Ordering::Acquire), output)
 }
 
 /// Runs a hardware command from the console or the panel, and describes the result.
@@ -2201,6 +2221,12 @@ impl Platform for KernelPlatform {
 
     fn hardware(&self, command: crate::devices::Command) -> io::Result<String> {
         hardware_command(command)
+    }
+
+    fn radio(&self, command: crate::fm::Command) -> io::Result<String> {
+        let status = radio_command(command)?;
+        send_to_panel(PanelInput::Radio(status.clone()));
+        Ok(status.text())
     }
 
     fn web_password(&self, password: Option<&str>) -> io::Result<String> {
