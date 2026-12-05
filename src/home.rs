@@ -635,15 +635,17 @@ fn bolt(canvas: &mut Canvas, x: u32, y: u32) {
     }
 }
 
-/// How the charger is doing, for a battery line: charging, or attached but holding
-/// the battery (full, or at the limit set on the Power page).
-pub fn charge_text(status: &Status) -> Option<&'static str> {
+/// How the charger is doing, for a battery line: charging, held at the limit set
+/// on the Power page, or attached and holding a full battery.
+pub fn charge_text(status: &Status) -> Option<String> {
     if status.charging {
-        Some("charging")
-    } else if status.charger {
-        Some("plugged in")
-    } else {
+        Some("charging".to_string())
+    } else if !status.charger {
         None
+    } else if let Some(millivolts) = status.charge_limit {
+        Some(format!("held at {}.{:02} V", millivolts / 1000, millivolts % 1000 / 10))
+    } else {
+        Some("plugged in".to_string())
     }
 }
 
@@ -696,6 +698,16 @@ mod tests {
         let clock = Clock::at(midnight + 16 * 3600 + 30 * 60).unwrap();
         assert_eq!((clock.day, clock.weekday, clock.hour), (6, 0, 0));
         assert_eq!(Clock::at(31 * 86_400 * 12), None);
+    }
+
+    #[test]
+    fn the_charge_text_tells_a_held_battery_from_a_charging_one() {
+        let plugged = Status { charger: true, ..Status::default() };
+        assert_eq!(charge_text(&Status::default()), None);
+        assert_eq!(charge_text(&Status { charging: true, ..plugged.clone() }).as_deref(), Some("charging"));
+        assert_eq!(charge_text(&plugged).as_deref(), Some("plugged in"));
+        let held = Status { charge_limit: Some(4100), ..plugged };
+        assert_eq!(charge_text(&held).as_deref(), Some("held at 4.10 V"));
     }
 
     #[test]

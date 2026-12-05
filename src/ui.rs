@@ -2305,10 +2305,11 @@ impl Ui {
         let time = clock.map_or_else(|| "--:--".to_string(), home::Clock::time_text);
         let time_x = (WIDTH - home::clock_text_width(&time, LOCK_CLOCK_HEIGHT)) / 2;
         home::clock_text(canvas, time_x, LOCK_CLOCK_Y - lift, LOCK_CLOCK_HEIGHT, &time, home::WHITE);
-        if let Some(percent) = status.battery_percent.filter(|_| home::charge_text(status).is_some()) {
+        if let (Some(percent), Some(charge)) = (status.battery_percent, home::charge_text(status)) {
             let y = LOCK_CLOCK_Y + LOCK_CLOCK_HEIGHT + 28 - lift;
-            let charge = if status.charging { "Charging" } else { "Plugged in" };
-            centered_text(canvas, y, TEXT_SMALL, &format!("{charge}, {percent}%"), home::WHITE);
+            let mut charge = charge.chars();
+            let first = charge.next().map(|letter| letter.to_ascii_uppercase()).unwrap_or_default();
+            centered_text(canvas, y, TEXT_SMALL, &format!("{first}{}, {percent}%", charge.as_str()), home::WHITE);
         }
         let hint = if self.passcode.is_some() { "Swipe up to unlock" } else { "Swipe up to open" };
         centered_text(canvas, LOCK_HINT_Y, TEXT_SMALL, hint, home::mix(home::WHITE, Rgb(0, 0, 0), 0.2));
@@ -3543,8 +3544,9 @@ mod tests {
             time: Some(1_796_428_800 + 13 * 3600 + 7 * 60),
             battery: "87% charging".to_string(),
             battery_percent: Some(87),
-            charging: true,
+            charging: false,
             charger: true,
+            charge_limit: Some(4100),
             wifi: "192.168.1.104/24".to_string(),
             wifi_up: true,
             network: "home network".to_string(),

@@ -253,6 +253,8 @@ fn screen_timeout() -> Duration {
 const SCREEN_LOG_LINES: usize = 40;
 const BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
+/// In mA, negative while the battery gives current.
+const BATTERY_CURRENT: &str = "/sys/class/power_supply/battery/current_now";
 const BATTERY_UEVENT: &str = "/sys/class/power_supply/battery/uevent";
 const POWER_CHECK: Duration = Duration::from_secs(60);
 const POWER_CHECK_EARLY: Duration = Duration::from_secs(5);
@@ -2439,8 +2441,15 @@ fn read_status() -> Status {
         uptime_seconds,
         time: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_secs()),
         battery_percent: capacity,
-        charging: read(BATTERY_STATUS).is_ok_and(|state| state.eq_ignore_ascii_case("charging")),
+        // The driver says Charging whenever a charger is on, even while a limit
+        // holds the battery and it slowly gives current: count only current in.
+        charging: read(BATTERY_STATUS).is_ok_and(|state| state.eq_ignore_ascii_case("charging"))
+            && read(BATTERY_CURRENT).ok().and_then(|text| text.parse::<i32>().ok()).is_some_and(|ma| ma > 0),
         charger: charger_attached(),
+        charge_limit: match supply_mode() {
+            supply::Mode::Limit(millivolts) => Some(millivolts),
+            _ => None,
+        },
         wifi_up: address.is_some(),
         battery,
         data: if mounted { "mounted" } else { "not mounted" }.into(),

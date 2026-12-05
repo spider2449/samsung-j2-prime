@@ -477,6 +477,13 @@ apply. `/sys/class/power_supply/battery/uevent` gives every value in one read:
 
 Whether a charger is attached comes from `usb/online` and `ac/online` instead.
 
+`POWER_SUPPLY_STATUS` stays `Charging` whenever a charger is attached, also while
+the Power page's limit holds the battery and it slowly gives current (-48 to
+-134 mA at 4100 mV on 2026-12-05). The status bar, lock screen, clock widget and
+Control Center therefore say *charging* only while `current_now` is above 0,
+*held at 4.10 V* with a charger and a limit, and *plugged in* otherwise; the bolt on
+the battery shows whenever a charger is attached.
+
 The init reads the battery once a minute, in charger mode too. It logs a `power:`
 line at the first reading, whenever the charger, the status or the health
 changes, and otherwise every 15 minutes, so the persistent log records battery
