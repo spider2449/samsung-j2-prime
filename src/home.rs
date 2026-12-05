@@ -60,7 +60,7 @@ impl App {
         match self {
             App::Camera => (Rgb(174, 174, 178), Rgb(44, 44, 48)),
             App::Console => (Rgb(36, 36, 40), Rgb(90, 230, 120)),
-            App::Status => (Rgb(94, 92, 230), WHITE),
+            App::Status => (Rgb(250, 250, 252), Rgb(48, 176, 199)),
             App::Settings => (Rgb(142, 142, 147), Rgb(58, 58, 62)),
             App::Radio => (Rgb(255, 149, 0), WHITE),
             App::Gps => (Rgb(52, 199, 89), WHITE),
@@ -154,12 +154,23 @@ fn symbol(app: App) -> Vec<(bool, Shape)> {
             add(line(25.0, 29.0, 12.0, 40.0, 3.5)),
             add(rounded(30.0, 39.0, 50.0, 45.0, 1.5)),
         ],
-        App::Status => vec![
-            add(rounded(9.0, 40.0, 18.0, 54.0, 2.0)),
-            add(rounded(21.0, 30.0, 30.0, 54.0, 2.0)),
-            add(rounded(33.0, 20.0, 42.0, 54.0, 2.0)),
-            add(rounded(45.0, 10.0, 54.0, 54.0, 2.0)),
-        ],
+        // A gauge: a dial open at the bottom, its marks, and the needle on its hub.
+        App::Status => {
+            let (x, y) = (32.0, 36.0);
+            let mut shapes = vec![
+                add(Shape::Arc { x, y, inner: 21.0, outer: 26.0, a0: -30.0, a1: 180.0 }),
+                add(Shape::Arc { x, y, inner: 21.0, outer: 26.0, a0: -180.0, a1: -150.0 }),
+            ];
+            for mark in 0..5 {
+                let angle = (210.0 - mark as f32 * 60.0).to_radians();
+                let (c, s) = (angle.cos(), -angle.sin());
+                shapes.push(add(line(x + 13.0 * c, y + 13.0 * s, x + 17.0 * c, y + 17.0 * s, 1.6)));
+            }
+            let needle = 40f32.to_radians();
+            shapes.push(add(line(x, y, x + 16.0 * needle.cos(), y - 16.0 * needle.sin(), 2.4)));
+            shapes.push(add(disc(x, y, 4.5)));
+            shapes
+        }
         App::Settings => {
             let mut shapes = vec![add(disc(32.0, 32.0, 19.0))];
             for tooth in 0..8 {
