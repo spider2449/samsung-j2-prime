@@ -48,6 +48,9 @@ const HELP: &str = "commands:
   fm on [MHZ] | off     the radio, at MHZ or the last frequency; the
                         headset cable is its antenna
   fm tune MHZ | seek up|down | output speaker|headset
+  modem                 the modem's state; it starts at boot, without a SIM
+  gpu [VIEW]            draw the Mandelbrot set with the GPU, VIEW 0 (all of
+                        it) to 4 (deepest), and say how long it took
   gps [on|off]          the GPS receiver's report, or start or stop it;
                         the first fix takes a minute or more outdoors
   ui tap X Y            act as if the screen were touched at X Y
@@ -96,6 +99,10 @@ pub trait Platform {
     fn web_password(&self, password: Option<&str>) -> io::Result<String>;
     /// Runs a hardware command: the vibrator, torch, sensors, sound or SD card.
     fn hardware(&self, command: crate::devices::Command) -> io::Result<String>;
+    /// Describes the modem's state.
+    fn modem(&self) -> io::Result<String>;
+    /// Draws a view of the Mandelbrot set with the GPU and describes the drawing.
+    fn gpu(&self, view: usize) -> io::Result<String>;
     /// Runs a GPS command and describes the receiver after it.
     fn gps(&self, command: crate::gps::Command) -> io::Result<String>;
     /// Runs a radio command and describes the radio after it.
@@ -226,6 +233,14 @@ pub fn execute(line: &str, out: &mut impl Write, platform: &impl Platform) -> io
             ["password"] => report(out, platform.web_password(None)),
             ["password", password] => report(out, platform.web_password(Some(password))),
             _ => writeln!(out, "usage: web password [NEW|off]"),
+        },
+        ("modem", "") => report(out, platform.modem()),
+        ("gpu", args) => match args.trim() {
+            "" => report(out, platform.gpu(0)),
+            step => match step.parse::<usize>() {
+                Ok(step) if step < crate::gpu::VIEWS.len() => report(out, platform.gpu(step)),
+                _ => writeln!(out, "usage: gpu [VIEW], VIEW 0 to {}", crate::gpu::VIEWS.len() - 1),
+            },
         },
         ("gps", args) => match crate::gps::parse_command(&args.split_whitespace().collect::<Vec<_>>()) {
             Some(command) => report(out, platform.gps(command)),
@@ -396,6 +411,14 @@ mod tests {
             Ok(format!("gps {command:?}"))
         }
 
+        fn gpu(&self, view: usize) -> io::Result<String> {
+            Ok(format!("gpu view {view}"))
+        }
+
+        fn modem(&self) -> io::Result<String> {
+            Ok("modem ready".to_string())
+        }
+
         fn web_password(&self, password: Option<&str>) -> io::Result<String> {
             Ok(format!("web password {password:?}"))
         }
@@ -411,6 +434,9 @@ mod tests {
         assert!(session("fm sideways\n", &fake).contains("usage: fm"));
         assert!(session("gps on\n", &fake).contains("gps On"));
         assert!(session("gps sideways\n", &fake).contains("usage: gps"));
+        assert!(session("gpu 2\n", &fake).contains("gpu view 2"));
+        assert!(session("gpu 99\n", &fake).contains("usage: gpu"));
+        assert!(session("modem\n", &fake).contains("modem ready"));
     }
 
     #[test]

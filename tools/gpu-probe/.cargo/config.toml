@@ -1,0 +1,19 @@
+# No NDK: link with lld against the phone's own bionic libraries, fetched into
+# sysroot/ by fetch-sysroot.sh, and enter through our own _start.
+[build]
+target = "armv7-linux-androideabi"
+
+[target.armv7-linux-androideabi]
+linker = "rust-lld"
+rustflags = [
+  "-C", "linker-flavor=ld.lld",
+  "-C", "relocation-model=pic",
+  "-C", "link-arg=--dynamic-linker=/system/bin/linker",
+  "-C", "link-arg=-pie",
+  "-C", "link-arg=--hash-style=both",
+  "-C", "link-arg=-Lsysroot",
+  "-C", "link-arg=-lc",
+  "-C", "link-arg=-ldl",
+  "-C", "link-arg=-lEGL",
+  "-C", "link-arg=-lGLESv2",
+]

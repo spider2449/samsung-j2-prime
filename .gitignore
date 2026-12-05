@@ -3,3 +3,5 @@ phone-tools/backup/
 phone-tools/downloads/
 phone-tools/platform-tools/
 target/
+tools/gpu-probe/sysroot/
+tools/gpu-probe/target/

@@ -31,9 +31,10 @@ pub const HEIGHT: u32 = 960;
 // Buttons leave space around them, so that a finger on the space presses nothing.
 const BUTTON_GAP: u32 = 8;
 const BOTTOM_ROW: Rect = Rect { x: MARGIN, y: HEIGHT - MARGIN - 74, width: WIDTH - MARGIN * 2, height: 74 };
-/// The home page has three rows of three buttons: more to a row do not fit CONSOLE.
+/// The home page has four rows of three buttons: more to a row do not fit CONSOLE.
 const HOME_UPPER_ROW: Rect = Rect { y: BOTTOM_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
 const HOME_TOP_ROW: Rect = Rect { y: HOME_UPPER_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
+const HOME_FIRST_ROW: Rect = Rect { y: HOME_TOP_ROW.y - BOTTOM_ROW.height - BUTTON_GAP, ..BOTTOM_ROW };
 /// The devices page: a value per line, from this height down.
 const DEVICES_TOP: u32 = 130;
 const DEVICES_LINE: u32 = 92;
@@ -120,6 +121,8 @@ pub enum Request {
     Radio(crate::fm::Command),
     /// A command for the GPS receiver.
     Gps(crate::gps::Command),
+    /// Draws a view of the Mandelbrot set with the GPU, by index in gpu::VIEWS.
+    Gpu(usize),
     /// Records a few seconds from the microphone, then plays them back.
     Echo { headset_microphone: bool, output: Output, volume: u8 },
 }
@@ -157,6 +160,7 @@ enum Page {
     Devices,
     Radio,
     Gps,
+    Gpu,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -215,6 +219,9 @@ enum Press {
     RadioOutput,
     OpenGps,
     GpsPower,
+    OpenGpu,
+    /// Draws the next, deeper view.
+    GpuNext,
 }
 
 struct Button {
@@ -286,6 +293,9 @@ pub struct Ui {
     radio: crate::fm::Status,
     /// The GPS receiver's latest report.
     gps: crate::gps::Status,
+    /// The GPU page's view, and the picture drawn for it.
+    gpu_view: usize,
+    gpu_image: Option<photo::Rgb>,
 }
 
 /// Which LED the devices page has on: TORCH steps through them.
@@ -325,6 +335,8 @@ impl Default for Ui {
             volume: START_VOLUME,
             radio: crate::fm::Status::default(),
             gps: crate::gps::Status::default(),
+            gpu_view: 0,
+            gpu_image: None,
         }
     }
 }
@@ -365,6 +377,10 @@ impl Ui {
     /// While the GPS page watches the receiver look for a fix, as a map would.
     pub fn keeps_screen_on(&self) -> bool {
         self.page == Page::Gps && self.gps.on
+    }
+
+    pub fn set_gpu_image(&mut self, image: photo::Rgb) {
+        self.gpu_image = Some(image);
     }
 
     pub fn set_gps(&mut self, status: crate::gps::Status) {
@@ -599,6 +615,18 @@ impl Ui {
                 self.reading = None;
                 return Some(Request::Level(true));
             }
+            Press::OpenGpu => {
+                self.page = Page::Gpu;
+                self.gpu_view = 0;
+                self.gpu_image = None;
+                self.message = "Drawing...".to_string();
+                return Some(Request::Gpu(0));
+            }
+            Press::GpuNext => {
+                self.gpu_view = (self.gpu_view + 1) % crate::gpu::VIEWS.len();
+                self.message = "Drawing...".to_string();
+                return Some(Request::Gpu(self.gpu_view));
+            }
             Press::OpenGps => {
                 self.page = Page::Gps;
                 return Some(Request::Gps(crate::gps::Command::Status));
@@ -806,15 +834,23 @@ impl Ui {
                 ("DEVICES", Press::OpenDevices),
                 ("RADIO", Press::OpenRadio),
                 ("GPS", Press::OpenGps),
+                ("GPU", Press::OpenGpu),
                 ("POWER", Press::OpenPower),
             ]
             .into_iter()
             .enumerate()
             .map(|(index, (label, press))| {
-                let row = [HOME_TOP_ROW, HOME_UPPER_ROW, BOTTOM_ROW][index / 3];
+                let row = [HOME_FIRST_ROW, HOME_TOP_ROW, HOME_UPPER_ROW, BOTTOM_ROW][index / 3];
                 Button::new(split(row, 3, index as u32 % 3), label, press)
             })
             .collect(),
+            Page::Gpu => {
+                let deeper = if self.gpu_view + 1 == crate::gpu::VIEWS.len() { "START" } else { "DEEPER" };
+                vec![
+                    Button::new(split(BOTTOM_ROW, 2, 0), deeper, Press::GpuNext),
+                    Button::new(split(BOTTOM_ROW, 2, 1), "BACK", Press::Home),
+                ]
+            }
             Page::Gps => {
                 let mut power = Button::new(split(BOTTOM_ROW, 2, 0), if self.gps.on { "OFF" } else { "ON" }, Press::GpsPower);
                 if self.gps.on {
@@ -1051,7 +1087,7 @@ impl Ui {
         };
         match self.page {
             // The status page, above the buttons.
-            Page::Home => screen::draw(canvas, WIDTH, HOME_TOP_ROW.y - MARGIN, status),
+            Page::Home => screen::draw(canvas, WIDTH, HOME_FIRST_ROW.y - MARGIN, status),
             Page::Power => title(canvas, "POWER"),
             Page::ConfirmRestart => {
                 title(canvas, "RESTART?");
@@ -1074,6 +1110,7 @@ impl Ui {
             Page::Devices => self.render_devices(canvas),
             Page::Radio => self.render_radio(canvas),
             Page::Gps => self.render_gps(canvas),
+            Page::Gpu => self.render_gpu(canvas),
         }
         for button in self.buttons() {
             let color = if self.pressed == Some(button.press) { PRESSED } else { button.color };
@@ -1214,6 +1251,20 @@ impl Ui {
         }
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 100, TEXT_SMALL, "Degrees. The bubble goes to the", MUTED);
         canvas.draw_text(MARGIN, LEVEL_TEXT_Y + 124, TEXT_SMALL, "raised side.", MUTED);
+    }
+
+    fn render_gpu(&self, canvas: &mut Canvas) {
+        title(canvas, "GPU");
+        let size = crate::gpu::SIZE as u32;
+        let (x, y) = ((WIDTH - size) / 2, 190);
+        match &self.gpu_image {
+            Some(image) if image.width as u32 == size && image.height as u32 == size => {
+                canvas.draw_rgb(x, y, size, size, &image.data);
+            }
+            _ => canvas.draw_text(MARGIN, 260, TEXT_MEDIUM, "Drawing with the Mali-T720...", MUTED),
+        }
+        let view = crate::gpu::VIEWS[self.gpu_view];
+        canvas.draw_text(MARGIN, y + size + 20, TEXT_SMALL, &format!("view {} of {}, {} iterations a pixel", self.gpu_view + 1, crate::gpu::VIEWS.len(), view.iterations), MUTED);
     }
 
     fn render_gps(&self, canvas: &mut Canvas) {
@@ -1429,7 +1480,7 @@ mod tests {
     fn a_button_acts_on_release_over_it() {
         let mut ui = Ui::default();
         // WI-FI, the first button of the top row.
-        ui.touch(Some((100, (HOME_TOP_ROW.y + 30) as i32)));
+        ui.touch(Some((100, (HOME_FIRST_ROW.y + 30) as i32)));
         assert_eq!(ui.page, Page::Home);
         assert!(matches!(ui.touch(None), Some(Request::Scan)));
         assert_eq!(ui.page, Page::Networks);
@@ -1446,6 +1497,16 @@ mod tests {
         assert!(matches!(ui.key(172), Some(Request::Devices(false))));
         assert_eq!(ui.page, Page::Home);
         assert_eq!(ui.last_key, Some("HOME"));
+    }
+
+    #[test]
+    fn the_gpu_page_goes_deeper_and_starts_over() {
+        let mut ui = Ui::default();
+        assert!(matches!(tap_button(&mut ui, Press::OpenGpu), Some(Request::Gpu(0))));
+        for view in 1..crate::gpu::VIEWS.len() {
+            assert!(matches!(tap_button(&mut ui, Press::GpuNext), Some(Request::Gpu(v)) if v == view));
+        }
+        assert!(matches!(tap_button(&mut ui, Press::GpuNext), Some(Request::Gpu(0))));
     }
 
     #[test]
@@ -1543,7 +1604,8 @@ mod tests {
             speed_kmh: Some(3.4),
             accuracy: Some(8.0),
         };
-        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps")] {
+        ui.gpu_image = Some(photo::Rgb { width: 512, height: 512, data: (0..512 * 512 * 3).map(|i| (i % 251) as u8).collect() });
+        for (page, name) in [(Page::Home, "home"), (Page::Devices, "devices"), (Page::Radio, "radio"), (Page::Gps, "gps"), (Page::Gpu, "gpu")] {
             ui.page = page;
             ui.render(&mut canvas, &status);
             let bytes = (format.bits_per_pixel / 8) as usize;
@@ -1799,6 +1861,7 @@ mod tests {
             Page::Devices,
             Page::Radio,
             Page::Gps,
+            Page::Gpu,
         ] {
             ui.page = page;
             ui.typed = "x".repeat(PASSPHRASE_LIMIT);
@@ -1828,7 +1891,7 @@ mod tests {
     fn button_labels_fit_their_buttons() {
         let mut ui = Ui::default();
         ui.set_networks((0..12).map(|index| network(&format!("network {index}"))).collect());
-        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices, Page::Radio, Page::Gps] {
+        for page in [Page::Home, Page::Power, Page::Networks, Page::Bluetooth, Page::Keyboard, Page::Camera, Page::Console, Page::Level, Page::Devices, Page::Radio, Page::Gps, Page::Gpu] {
             ui.page = page;
             for console_keys in [true, false] {
                 ui.console_keys = console_keys;

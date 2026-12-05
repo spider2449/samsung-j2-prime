@@ -10,7 +10,8 @@
 //! when data arrives loops in the kernel, using a whole CPU, and no signal ends it.
 //!
 //! The daemon needs the chip id from the property `persist.mtk.wcn.combo.chipid`,
-//! the receiver's calibration in the `nvdata` partition (as `/data/nvram`), and a
+//! the receiver's calibration in the `nvdata` partition (as `/data/nvram`, which
+//! the modem shares), and a
 //! writable `/data/misc/gps` for its caches.
 
 use std::collections::BTreeMap;
@@ -158,10 +159,6 @@ mod device {
     const NMEA_SYSFS_DEV: &str = "/sys/class/gpsdrv/mtkgps/dev";
     /// The name of the engine device's major number in /proc/devices.
     const ENGINE_DRIVER: &str = "mtk_stp_GPS_chrdev";
-    const NVDATA_DEVICE: &str = "/dev/nvdata";
-    const NVDATA_DIR: &str = "/nvdata";
-    /// Where the daemon looks for the calibration, as on Android.
-    const NVRAM_LINK: &str = "/data/nvram";
     const CACHE_DIR: &str = "/data/misc/gps";
     const POLLIN: i16 = 1;
     const O_NONBLOCK: i32 = 0o4000;
@@ -292,13 +289,8 @@ mod device {
     }
 
     fn prepare() -> io::Result<()> {
-        if !Path::new(NVDATA_DIR).join("APCFG").exists() {
-            fs::create_dir_all(NVDATA_DIR)?;
-            crate::network::mount_read_only(NVDATA_DEVICE, NVDATA_DIR)?;
-        }
-        if fs::symlink_metadata(NVRAM_LINK).is_err() {
-            std::os::unix::fs::symlink(NVDATA_DIR, NVRAM_LINK)?;
-        }
+        // Read-write, as the modem needs it; the daemon only reads it.
+        crate::modem::mount_nvdata()?;
         fs::create_dir_all(CACHE_DIR)?;
         if !Path::new(NMEA_DEVICE).exists() {
             let dev = fs::read_to_string(NMEA_SYSFS_DEV)?;

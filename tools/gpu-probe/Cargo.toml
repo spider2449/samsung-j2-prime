@@ -1,0 +1,17 @@
+[package]
+name = "gpu-probe"
+version = "0.1.0"
+edition = "2021"
+description = "Draws with the J2 Prime's Mali GPU through the stock Android GL libraries"
+publish = false
+
+# Its own workspace: it builds for Android's bionic, not for the init's musl.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

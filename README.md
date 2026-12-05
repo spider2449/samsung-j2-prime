@@ -901,24 +901,70 @@ runs and reports once a second, but saw no satellite in 12 minutes outdoors.
 - It needs two properties, in the init's property area: the chip id
   `persist.mtk.wcn.combo.chipid=0x0321`, without which it picks no settings, and
   `service.nvram_init=Ready`, without which it waits 10 s and then runs without the
-  receiver's calibration (26 MHz TCXO, LNA mode 0) from `nvdata`, mounted read-only
-  as `/data/nvram`.
+  receiver's calibration (26 MHz TCXO, LNA mode 0) from `nvdata`, which the
+  modem's start mounts as `/data/nvram`.
 - `/dev/mtkgps` must only be read without blocking. A blocking read that waits when
   data arrives loops in the kernel (`mt3326_gps_read` keeps calling
   `wait_event_interruptible` while it returns 0), taking a whole CPU, and SIGKILL
   does not end it; only a restart does.
 - The receiver's clock is shared with the modem (co-VCTCXO, whose frequency the
-  modem corrects). The modem does not run under this init yet, which may be why no
-  satellite is heard.
+  modem corrects). The modem did not run under this init then, which may be why no
+  satellite was heard. It does now (see Modem).
 
-## Modem (not working yet)
+## Properties
 
-The bootloader loads the modem image (`LK load MD success`), and the stock
-`ccci_mdinit` and `ccci_fsd` start it with the same kernel steps and runtime data
-as Android logged. Android's modem then asked `ccci_fsd` for its NVRAM files within
-40 ms; here it sent two requests that went unanswered and asserted after 66 s
-(`cldmacore_ccci.c` line 443). They need `nvdata` mounted read-write and the
-properties `ro.crypto.state=unencrypted` and `vold.decrypt=trigger_restart_framework`.
+Stock programs read properties from `/dev/__properties__`, which the init builds
+(`src/properties.rs`), and set them through `/dev/socket/property_service`, which
+the init serves as Android's init does: one request a connection, then the
+connection closes. Changes are written into the live file in the order bionic's
+readers expect (the record marked dirty, the value, the record clean, then the
+area's serial), so every process sees them at once. `ro.` properties cannot
+change. `ctl.start` and `ctl.stop` restart the modem's file server, and only
+record `init.svc.*` for the Android services that do not exist here.
+
+## Modem
+
+The modem starts at boot, after `/data` is mounted (`src/modem.rs`), and is
+ready about 3 s into the boot. The console's `modem` command shows its state. No
+SIM is fitted, so it cannot register, but with its radio on it hears the cells
+around it (`AT+COPS=?` lists the four Taiwanese operators on LTE).
+
+- The bootloader loads the modem's image. The stock `ccci_mdinit` boots it and
+  watches it, and `ccci_fsd` serves its files. The init makes the `/dev` nodes
+  from `/sys/class/ccci_node`.
+- `ccci_fsd` waits for `mtk.md1.status`, which `ccci_mdinit` sets through the
+  property service. Without that service the modem's first file requests went
+  unanswered and it asserted after 66 s (`cldmacore_ccci.c` line 443).
+- The files: its NVRAM in `nvdata`, mounted read-write at `/nvdata` and linked as
+  `/data/nvram`, and its protected records (`ST33A009` and others) in `protect1`
+  and `protect2`, at `/protect_f` and `/protect_s`. Without them it raised an
+  exception 13 s after becoming ready and asked to be reset. Both partitions are
+  in `phone-tools/backup/partitions`.
+- `ccci_mdinit` also needs `ro.crypto.state=unencrypted` and
+  `vold.decrypt=trigger_restart_framework`, which it waits for as it would for
+  Android's vold.
+- `/dev/ttyC0` is its AT port, as Android's radio daemon uses it. It allows one
+  open at a time. The radio starts off (`+CFUN: 4`); `AT+CFUN=1` turns it on.
+
+## GPU
+
+The GPU page and the console's `gpu [VIEW]` draw the Mandelbrot set at 512x512
+with the Mali-T720 MP2, through the stock driver (`libGLES_mali.so`, reached
+through `libEGL.so` and `libGLESv2.so`): it reports OpenGL ES 3.1, driver
+r7p0, and draws 256 iterations a pixel in about 45 ms. DEEPER zooms in five
+steps.
+
+- The drawing runs in `tools/gpu-probe`, a small Rust program for bionic, since the
+  stock driver needs Android's C library. It is `no_std`, built for
+  `armv7-linux-androideabi` and linked by rust-lld against the phone's own
+  libraries (no NDK): `tools/gpu-probe/fetch-sysroot.sh` copies them into its
+  `sysroot`, out of git, then `cargo build --release` there. Its `_start` is ARM
+  code that calls bionic's `__libc_init`.
+- It draws into an EGL pbuffer with a GLES2 fragment shader, reads the pixels back
+  and writes a PPM, then prints the renderer and the times.
+- `build.rs` embeds the built probe in the init; without it the init builds without
+  GPU drawing. The init writes it to `/run/gpu-probe`, makes `/dev/mali0` and
+  `/dev/ion`, and runs it.
 
 ## Hardware not yet used
 
@@ -941,8 +987,8 @@ with no bound driver (`gyro`, `msensor`, `gsensor`, `alsps`, `stk3013`, `tc305k-
 | GPS | `mt3326-gps`, `/dev/stpgps`, stock `mnld` | Runs, no fix yet (see GPS) |
 | FM radio | `fm` driver | Works, with the headset cable as its antenna (see FM radio) |
 | microSD slot | `mmc1` (`11240000.msdc1`), card detect on a GPIO | Mounted on /mnt/sdcard when inserted (see Devices page) |
-| Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd`, `rild` | No SIM here |
-| GPU | `mali0` | Needs the stock blob |
+| Modem | CCCI (`ccci_*`, `ttyC0`..`ttyC4`), stock `ccci_mdinit`, `ccci_fsd` | Runs and hears the cells; no SIM here, no radio daemon (see Modem) |
+| GPU | `mali0`, Mali-T720 MP2 | Draws with the stock driver (see GPU) |
 
 ### Hardware capture
 

@@ -314,6 +314,11 @@ mod device {
         Card::None
     }
 
+    /// Mounts an ext4 partition read-write.
+    pub(crate) fn mount_ext4(source: &str, target: &str, flags: u64) -> io::Result<()> {
+        mount_one(source, target, "ext4", flags as c_ulong, "")
+    }
+
     fn mount_one(source: &str, target: &str, fstype: &str, flags: c_ulong, options: &str) -> io::Result<()> {
         let source = cstring(source)?;
         let target = cstring(target)?;

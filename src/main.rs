@@ -33,6 +33,10 @@ mod fb;
 mod fm;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod gps;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod gpu;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod modem;
 #[cfg(any(target_os = "linux", test))]
 mod input;
 #[cfg(any(target_os = "linux", test))]

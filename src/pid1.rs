@@ -187,6 +187,10 @@ const STOCK_PROPERTIES: &[(&str, &str)] = &[
     // Without it the GPS daemon waits 10 s, then runs without the receiver's
     // calibration from nvdata and hears no satellites.
     ("service.nvram_init", "Ready"),
+    // The modem's starter waits for these before it boots the modem, as it would
+    // for an unencrypted phone after Android's vold.
+    ("ro.crypto.state", "unencrypted"),
+    ("vold.decrypt", "trigger_restart_framework"),
 ];
 
 /// The framebuffer, `mtkfb`: 540x960 at 32 bits, three pages in a 544-pixel stride.
@@ -709,8 +713,9 @@ fn log_tail() -> String {
 /// Partitions made as /dev/NAME nodes, for the console and for mounting /system and
 /// /data. Only `userdata` is written to, through the filesystem mounted on /data.
 /// `EFS` holds the Wi-Fi MAC address and is mounted read-only. `nvdata` holds the
-/// GPS calibration and is mounted read-only when GPS starts.
-const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata", "EFS", "nvdata"];
+/// GPS calibration and the modem's NVRAM; `protect1` and `protect2` hold the modem's
+/// protected records. The modem's start mounts all three read-write.
+const EXPOSED_PARTITIONS: &[&str] = &["boot", "recovery", "system", "userdata", "EFS", "nvdata", "protect1", "protect2"];
 
 static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 /// Held for reading while a child is waited for, so that the reaper, which takes
@@ -764,6 +769,8 @@ enum PanelInput {
     Radio(crate::fm::Status),
     /// The GPS receiver's latest report.
     Gps(crate::gps::Status),
+    /// A picture the GPU drew.
+    GpuImage(crate::photo::Rgb),
 }
 
 /// The shell of the panel's console, on a pseudo-terminal. From amazing-a32-os 07fa8f1.
@@ -1098,8 +1105,11 @@ pub fn run() -> ! {
     if let Err(err) = mount_system() {
         errors.push(format!("mount {SYSTEM_DIR} failed: {err}"));
     }
-    if let Err(err) = write_property_area() {
-        errors.push(format!("property area failed: {err}"));
+    match write_property_area() {
+        Ok(()) => {
+            thread::spawn(property_service);
+        }
+        Err(err) => errors.push(format!("property area failed: {err}")),
     }
     if let Err(err) = prepare_etc() {
         errors.push(format!("/etc failed: {err}"));
@@ -1420,6 +1430,10 @@ fn run_status_screen() -> io::Result<()> {
                     }
                     PanelInput::Radio(status) => panel.set_radio(status),
                     PanelInput::Gps(status) => panel.set_gps(status),
+                    PanelInput::GpuImage(image) => {
+                        last_use = Instant::now();
+                        panel.set_gpu_image(image);
+                    }
                     PanelInput::Devices(snapshot) => {
                         if work.devices.is_some() {
                             panel.set_devices(snapshot);
@@ -1577,6 +1591,13 @@ fn panel_requests(requests: mpsc::Receiver<Request>) {
             Request::Hardware(command) => match hardware_command(command) {
                 Ok(text) => say(capitalize(&text)),
                 Err(err) => say(format!("Failed: {err}")),
+            },
+            Request::Gpu(view) => match gpu_draw(view) {
+                Ok((image, report)) => {
+                    say(report.text());
+                    send_to_panel(PanelInput::GpuImage(image));
+                }
+                Err(err) => say(format!("GPU: {err}")),
             },
             Request::Gps(command) => match gps_command(command) {
                 Ok(status) => say(status.text()),
@@ -1750,6 +1771,14 @@ fn run_power_key() -> io::Result<()> {
 
 /// The volume the panel shows, for sounds started from the console too.
 static VOLUME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::audio::DEFAULT_VOLUME);
+
+/// Draws a view with the GPU; one drawing at a time.
+fn gpu_draw(view: usize) -> io::Result<(crate::photo::Rgb, crate::gpu::Report)> {
+    static DRAWING: Mutex<()> = Mutex::new(());
+    let _one = DRAWING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let view = crate::gpu::VIEWS.get(view).ok_or_else(|| io::Error::other("no such view"))?;
+    crate::gpu::draw(view)
+}
 
 /// Runs a GPS command; while it runs, its reports reach the panel.
 fn gps_command(command: crate::gps::Command) -> io::Result<crate::gps::Status> {
@@ -2032,6 +2061,14 @@ fn storage_and_network() {
         }
         Err(err) => log(&format!("firewall: failed, so SSH and the web page stay off: {err}")),
     }
+    // After /data, which holds the modem's NVRAM link and settings.
+    if let Err(err) = thread::Builder::new().spawn(|| {
+        if let Err(err) = crate::modem::start() {
+            log(&format!("modem: not started: {err}"));
+        }
+    }) {
+        log(&format!("modem: thread failed: {err}"));
+    }
     // After /data, which holds the choice. It waits for the Wi-Fi start, which brings
     // up the chip Bluetooth shares.
     if let Err(err) = thread::Builder::new().spawn(bluetooth_service) {
@@ -2249,6 +2286,16 @@ impl Platform for KernelPlatform {
         hardware_command(command)
     }
 
+    fn modem(&self) -> io::Result<String> {
+        Ok(crate::modem::describe(get_property("mtk.md1.status").as_deref()))
+    }
+
+    fn gpu(&self, view: usize) -> io::Result<String> {
+        let (image, report) = gpu_draw(view)?;
+        send_to_panel(PanelInput::GpuImage(image));
+        Ok(report.details(&crate::gpu::VIEWS[view]))
+    }
+
     fn gps(&self, command: crate::gps::Command) -> io::Result<String> {
         gps_command(command).map(|status| status.text())
     }
@@ -2396,12 +2443,78 @@ pub(crate) fn run_child(command: &mut Command) -> io::Result<ExitStatus> {
     command.status()
 }
 
+/// The properties and the open area file, which the property service changes.
+static PROPERTIES: Mutex<Option<(crate::properties::Store, File)>> = Mutex::new(None);
+const PROPERTY_SOCKET: &str = "/dev/socket/property_service";
+
 /// Writes the file bionic reads properties from. Bionic rejects it unless root owns
 /// it and only root can write to it.
 fn write_property_area() -> io::Result<()> {
-    let bytes = crate::properties::build_area(STOCK_PROPERTIES).map_err(io::Error::other)?;
-    fs::write(PROPERTY_AREA, bytes)?;
-    fs::set_permissions(PROPERTY_AREA, fs::Permissions::from_mode(0o444))
+    let store = crate::properties::Store::new(STOCK_PROPERTIES).map_err(io::Error::other)?;
+    fs::write(PROPERTY_AREA, store.bytes())?;
+    fs::set_permissions(PROPERTY_AREA, fs::Permissions::from_mode(0o444))?;
+    let file = File::options().read(true).write(true).open(PROPERTY_AREA)?;
+    *PROPERTIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((store, file));
+    Ok(())
+}
+
+/// A property's value now.
+pub(crate) fn get_property(name: &str) -> Option<String> {
+    let properties = PROPERTIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    properties.as_ref()?.0.get(name)
+}
+
+/// Sets a property in the live area, where every stock program sees it at once.
+pub(crate) fn set_property(name: &str, value: &str) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut properties = PROPERTIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (store, file) = properties.as_mut().ok_or_else(|| io::Error::other("no property area"))?;
+    for (at, bytes) in store.set(name, value).map_err(io::Error::other)? {
+        file.write_all_at(&bytes, at as u64)?;
+    }
+    Ok(())
+}
+
+/// Android's property service: stock programs send `property_set` requests to
+/// this socket, one per connection, and wait for it to close. The modem's file
+/// server, for one, waits for the modem's status that its starter sets.
+fn property_service() {
+    use std::os::unix::net::UnixListener;
+    let listener = (|| {
+        fs::create_dir_all("/dev/socket")?;
+        let _ = fs::remove_file(PROPERTY_SOCKET);
+        let listener = UnixListener::bind(PROPERTY_SOCKET)?;
+        fs::set_permissions(PROPERTY_SOCKET, fs::Permissions::from_mode(0o666))?;
+        Ok::<_, io::Error>(listener)
+    })();
+    let listener = match listener {
+        Ok(listener) => listener,
+        Err(err) => {
+            log(&format!("properties: no service: {err}"));
+            return;
+        }
+    };
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut message = [0u8; crate::properties::MESSAGE_LEN];
+        if stream.read_exact(&mut message).is_err() {
+            continue;
+        }
+        match crate::properties::parse_message(&message) {
+            // Requests to start or stop Android services: the modem's.
+            Some((name, value)) if name.starts_with("ctl.") => match crate::modem::control_request(&name, &value) {
+                Ok(done) => log(&format!("properties: {name} {value}: {done}")),
+                Err(err) => log(&format!("properties: {name} {value}: {err}")),
+            },
+            Some((name, value)) => match set_property(&name, &value) {
+                Ok(()) => log(&format!("properties: {name}={value}")),
+                Err(err) => log(&format!("properties: {name}={value} refused: {err}")),
+            },
+            None => log("properties: unreadable request"),
+        }
+        // Closing the connection tells the caller the property is set.
+    }
 }
 
 /// Makes a writable /etc with links into /system/etc, which stock programs and the
